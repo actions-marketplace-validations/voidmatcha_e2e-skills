@@ -27,13 +27,16 @@ while [ "$#" -gt 0 ]; do
     --full)
       [ "$CI_MODE_SET" = "0" ] || { echo "ci-local: conflicting modes" >&2; exit 2; }
       CI_MODE_SET=1; CI_MODE=full; shift ;;
+    --all)
+      [ "$CI_MODE_SET" = "0" ] || { echo "ci-local: conflicting modes" >&2; exit 2; }
+      CI_MODE_SET=1; CI_MODE=all; shift ;;
     --changed)
       [ "$CI_MODE_SET" = "0" ] && [ "$#" -ge 2 ] && [ -n "$2" ] && [[ "$2" != --* ]] || {
         echo "ci-local: --changed requires one BASE and no other mode" >&2; exit 2;
       }
       CI_MODE_SET=1; CI_MODE=scoped; CI_BASE="$2"; shift 2 ;;
     --plan) CI_PLAN=1; shift ;;
-    *) echo "usage: ci-local.sh [--quiet] [--full | --changed BASE] [--plan]" >&2; exit 2 ;;
+    *) echo "usage: ci-local.sh [--quiet] [--full | --all | --changed BASE] [--plan]" >&2; exit 2 ;;
   esac
 done
 
@@ -113,8 +116,16 @@ run_python -c 'import sys; assert __debug__; raise SystemExit(0)' ||
 
 # Full runs do not depend on the selector, preserving the default gate.
 CI_GROUPS="generator verification install behavioral evidence holdout scanner harness fixtures tooling preflight postfix parity selfscan"
+# Frozen and experimental suites guard no shipped behavior: the frozen
+# 2026-10-22 shell oracle (digest-pinned, not the Node product) and
+# repository-only tooling (assertion flip, fixed-fault pilot). --all runs them,
+# as do hosted main pushes, the weekly schedule and the release gate; a scoped
+# run selects one when its own paths change.
+CI_EXTRA_GROUPS="legacy experimental"
+CI_KNOWN_GROUPS="$CI_GROUPS $CI_EXTRA_GROUPS"
 CI_SELECTED="$CI_GROUPS"
 CI_REASON="explicit or default full CI"
+[ "$CI_MODE" = "all" ] && CI_REASON="explicit --all CI, including frozen and experimental groups"
 if [ "$CI_MODE" = "scoped" ]; then
   if CI_SELECTION="$(run_python scripts/ci/lib/ci-scope.py --repo "$REPO_ROOT" --base "$CI_BASE")"; then
     CI_VALID=1
@@ -128,7 +139,7 @@ if [ "$CI_MODE" = "scoped" ]; then
     [ -n "$CI_REASON" ] && [ -n "$CI_SELECTED" ] || CI_VALID=0
     [ "$CI_SELECTED" = "-" ] && CI_SELECTED=""
     for CI_GROUP in $CI_SELECTED; do
-      [[ " $CI_GROUPS " == *" $CI_GROUP "* ]] || CI_VALID=0
+      [[ " $CI_KNOWN_GROUPS " == *" $CI_GROUP "* ]] || CI_VALID=0
     done
     if [ "$CI_VALID" != "1" ]; then
       CI_MODE=full; CI_SELECTED="$CI_GROUPS"; CI_REASON="invalid selector result; full CI required"
@@ -138,12 +149,15 @@ if [ "$CI_MODE" = "scoped" ]; then
   fi
 fi
 [ "$CI_MODE" = "full" ] && CI_SELECTED="$CI_GROUPS"
+[ "$CI_MODE" = "all" ] && CI_SELECTED="$CI_KNOWN_GROUPS"
 selected() { [[ " $CI_SELECTED " == *" $1 "* ]]; }
 echo "ci-local: $CI_MODE plan: $CI_REASON"
 echo "ci-local: always run: isolation, shell syntax, source/security, review, documentation/release contracts"
-for CI_GROUP in $CI_GROUPS; do
+for CI_GROUP in $CI_KNOWN_GROUPS; do
   if selected "$CI_GROUP"; then
     echo "ci-local: run group: $CI_GROUP"
+  elif [ "$CI_MODE" = "full" ]; then
+    echo "ci-local: --all only: $CI_GROUP (frozen or experimental)"
   else
     echo "ci-local: omitted group: $CI_GROUP (changed scope)"
   fi
@@ -187,6 +201,8 @@ run_python scripts/ci/test-python-invocation.py ||
 run_python scripts/ci/test-eval-schema.py ||
   fail "test-eval-schema.py"
 run_python scripts/ci/test-ci-scope.py || fail "test-ci-scope.py"
+run_python scripts/ci/test-frozen-suite-runner.py || fail "test-frozen-suite-runner.py"
+run_python scripts/ci/test-skill-audit.py || fail "test-skill-audit.py"
 run_python scripts/ci/test-self-scan-view.py ||
   fail "test-self-scan-view.py"
 
@@ -202,6 +218,7 @@ step "Current documentation contracts"
 run_python scripts/ci/test-current-docs.py || fail "test-current-docs.py"
 
 run_python scripts/ci/test-release-claims.py || fail "test-release-claims.py"
+run_python scripts/ci/test-npm-publication.py || fail "test-npm-publication.py"
 run_python scripts/ci/test-pending-markers.py || fail "test-pending-markers.py"
 
 step "Trusted Node.js runtime"
@@ -279,6 +296,8 @@ run_python scripts/ci/test-codex-manifest.py ||
   fail "test-codex-manifest.py"
 run_python scripts/ci/test-codex-smoke-contract.py ||
   fail "test-codex-smoke-contract.py"
+run_python scripts/evals/host-first-use/test_smoke.py || fail "host-first-use/test_smoke.py"
+run_python scripts/ci/test-host-browser.py || fail "test-host-browser.py"
 run_python scripts/ci/test-reinstall-skills.py ||
   fail "test-reinstall-skills.py"
 "$NODE_BIN" --test scripts/ci/test-all-in-one-install-node.mjs ||
@@ -333,34 +352,22 @@ run_python scripts/ci/test-node-scanner-guards.py ||
   fail "test-node-scanner-guards.py"
 run_python scripts/ci/test-node-scanner.py --node "$NODE_BIN" ||
   fail "test-node-scanner.py"
-step "Frozen shell oracle mechanism contracts (not Node product)"
-run_python scripts/ci/test-scanner-scope-graph.py ||
-  fail "test-scanner-scope-graph.py"
-run_python scripts/ci/test-scanner-scope-watch.py ||
-  fail "test-scanner-scope-watch.py"
-run_python scripts/ci/test-scanner-scope-lexer.py ||
-  fail "test-scanner-scope-lexer.py"
-run_python scripts/ci/test-scanner-scope-paths.py ||
-  fail "test-scanner-scope-paths.py"
-run_python scripts/ci/test-scanner-scope-worker.py ||
-  fail "test-scanner-scope-worker.py"
-run_python scripts/ci/test-scanner-worker-integration.py ||
-  fail "test-scanner-worker-integration.py"
-run_python scripts/ci/test-scanner-catch-discovery.py ||
-  fail "test-scanner-catch-discovery.py"
-run_python scripts/ci/test-scanner-try-catch-v1.py ||
-  fail "test-scanner-try-catch-v1.py"
-run_python scripts/ci/test-scanner-conditional-discovery.py ||
-  fail "test-scanner-conditional-discovery.py"
-run_python scripts/ci/test-scanner-conditional-integration.py ||
-  fail "test-scanner-conditional-integration.py"
-run_python scripts/ci/test-scanner-assertion-token-guard.py ||
-  fail "test-scanner-assertion-token-guard.py"
-run_python scripts/ci/test-scanner-rule-scope-predicate-cache.py ||
-  fail "test-scanner-rule-scope-predicate-cache.py"
 step "Reviewer scanner regression contracts"
 run_python scripts/ci/test-reviewer-scanner.py ||
   fail "test-reviewer-scanner.py"
+# Current scan.sh product checks that live beside frozen-oracle suites.
+run_python scripts/ci/test-scanner-try-catch-v1.py ||
+  fail "test-scanner-try-catch-v1.py"
+run_python scripts/ci/test-scanner-scope-worker.py SandboxedScannerTests ||
+  fail "test-scanner-scope-worker.py SandboxedScannerTests"
+
+fi
+
+if selected legacy; then
+step "Frozen shell oracle mechanism contracts (not Node product)"
+# Keep the original twelve suite invocations and every test inside them. Only
+# independent process-owned fixture roots overlap, with at most two suites.
+run_python scripts/ci/run-frozen-suites.py || fail "run-frozen-suites.py"
 
 fi
 
@@ -395,6 +402,21 @@ run_python scripts/ci/test-cypress-timeout-zero-probe.py ||
 
 fi
 
+if selected experimental; then
+step "Experimental repository tooling (assertion flip, fixed-fault pilot)"
+run_python scripts/evals/run-rotten-green-fixtures.py --validate-only >/dev/null ||
+  fail "run-rotten-green-fixtures.py --validate-only"
+run_python scripts/ci/test-rotten-green.py ||
+  fail "test-rotten-green.py"
+run_python scripts/evals/run-cypress-flip-fixtures.py --validate-only >/dev/null ||
+  fail "run-cypress-flip-fixtures.py --validate-only"
+run_python scripts/ci/test-cypress-flip.py ||
+  fail "test-cypress-flip.py"
+run_python scripts/ci/test-reviewer-check.py ||
+  fail "test-reviewer-check.py"
+
+fi
+
 if selected tooling; then
 step "Local ESLint path"
 run_python scripts/ci/test-eslint-import-resolution.py --node "$NODE_BIN" ||
@@ -402,8 +424,6 @@ run_python scripts/ci/test-eslint-import-resolution.py --node "$NODE_BIN" ||
 run_python scripts/ci/test-local-eslint-node.py || fail "test-local-eslint-node.py"
 run_python scripts/ci/test-reviewer-trust-contract.py ||
   fail "test-reviewer-trust-contract.py"
-run_python scripts/ci/test-reviewer-check.py ||
-  fail "test-reviewer-check.py"
 run_python scripts/ci/test-reviewer-probe.py --node "$NODE_BIN" ||
   fail "test-reviewer-probe.py"
 run_python scripts/evals/hybrid-check-pilot/check-docker-matrix/test_notepad_adapter_v1.py ||
@@ -414,8 +434,8 @@ run_python scripts/dev/reviewer-contract.py ||
   fail "reviewer-contract.py"
 run_python scripts/ci/test-reviewer-output-discipline-v2.py ||
   fail "test-reviewer-output-discipline-v2.py"
-run_python scripts/ci/test-scanner-bounded-rule-v1.py ||
-  fail "test-scanner-bounded-rule-v1.py"
+run_python scripts/ci/test-scanner-bounded-rule-v1.py NodeBoundedReportTests ||
+  fail "test-scanner-bounded-rule-v1.py NodeBoundedReportTests"
 run_python scripts/ci/test-scanner-vendored-bundle-v1.py ||
   fail "test-scanner-vendored-bundle-v1.py"
 run_python scripts/ci/test-scanner-determinism-v1.py ||
@@ -479,8 +499,10 @@ fi
   print_timing_summary
   echo ""
   echo "========================================"
-  if [ "$CI_MODE" = "full" ]; then
-    echo "  ci-local: all checks passed"
+  if [ "$CI_MODE" = "all" ]; then
+    echo "  ci-local: all checks passed, including frozen and experimental groups"
+  elif [ "$CI_MODE" = "full" ]; then
+    echo "  ci-local: all checks passed (frozen and experimental groups need --all)"
   else
     echo "  ci-local: scoped checks passed (full CI not run)"
   fi

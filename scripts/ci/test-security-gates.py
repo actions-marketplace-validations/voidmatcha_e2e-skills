@@ -26,12 +26,19 @@ HOL_SCANNER_FALSE_POSITIVE_PATHS = {
     "scripts/ci/test-local-eslint-node.py",
     "scripts/evals/node-scanner-spike/local-eslint/run.mjs",
     "packages/scanner/test/credentials.test.mjs",
+    # Doctor redaction test uses a fixed fake secret, never a credential.
+    "packages/scanner/test/setup-doctor.test.mjs",
     "packages/scanner/test/config-context.test.mjs",
+    # eval source literals are parsed by the classifier/scan CLI, never executed.
+    "packages/scanner/test/receivers-stable-let.test.mjs",
+    "packages/scanner/test/receivers-hook-init.test.mjs",
     "packages/scanner/test/probe-error-linkage.test.mjs",
     "packages/scanner/test/probe-cypress.test.mjs",
     "scripts/ci/test-reviewer-probe.py",
     "packages/scanner/test/probe-entry.test.mjs",
     "packages/scanner/test/probe-lifecycle.test.mjs",
+    # Cisco spawnSync( signature on an argv-array rerun of the bundled scanner.
+    "skills/e2e-reviewer/scripts/scanner/src/check-report.mjs",
     # Fixed Node programs receive argv arrays and JSON-serialized fixture paths.
     "scripts/ci/test-all-in-one-install-node.mjs",
     "packages/scanner/test/probe-runtime.test.mjs",
@@ -39,6 +46,8 @@ HOL_SCANNER_FALSE_POSITIVE_PATHS = {
     "packages/scanner/test/cli.test.mjs",
     "packages/scanner/test/legacy-oracle.test.mjs",
     "scripts/ci/test-codex-smoke-contract.py",
+    # Compiles only the fixed repository recorder literal into a function object.
+    "scripts/ci/test-cypress-flip.py",
     "scripts/ci/test-eval-isolation.py",
     "scripts/ci/test-eval-schema.py",
     "scripts/ci/test-generator-faultkill-runner.py",
@@ -193,6 +202,10 @@ def main() -> None:
     for check in early_checks:
         assert ci_local.count(check) == 1, f"CI must run {check} exactly once"
     assert ci_local.index('step "Python isolation bootstrap"') < ci_local.index('step "Shell syntax"') < ci_local.index('step "Source and security contracts"') < ci_local.index('step "Review checks"')
+    # review.sh --only exists for the parity drift smoke test; gates run every section.
+    for gate in (CI_LOCAL, ROOT / "scripts/hooks/pre-push"):
+        gate_text = gate.read_text(encoding="utf-8")
+        assert "review.sh" in gate_text and "--only" not in gate_text, f"{gate.name} must run every review section"
     for historical in ("test-reviewer-evidence-v3.py", "test-reviewer-release-v1.py", "test-reviewer-holdout-v22.py"):
         assert historical not in ci_local, "historical evidence belongs in ci-evidence.sh"
 
@@ -225,7 +238,10 @@ def main() -> None:
     assert 'const metadata = fs.statSync(process.execPath);' in workflow
     assert '(metadata.mode & 0o022) !== 0' in workflow
     assert "/bin/bash -p scripts/ci/ci-local.sh" in workflow
-    assert 'ci_args=(--full)' in workflow
+    assert 'ci_args=(--all)' in workflow
+    assert re.search(r'(?m)^  schedule:\n    - cron: "[^"]+"$', workflow), "weekly --all run"
+    assert 'run_python scripts/ci/test-scanner-try-catch-v1.py' in ci_local.split('if selected legacy;')[0], \
+        "current scan.sh suite must stay in the product groups"
     assert 'ci_args=(--changed "$CI_BASE_SHA")' in workflow
     assert 'if [[ "$CI_EVENT_NAME" == pull_request ]]; then' in workflow
     assert 'CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}' in workflow
@@ -238,10 +254,16 @@ def main() -> None:
     assert '< "$RUNNER_TEMP/ci-local-report.txt"' in workflow
     assert "tee ci-local-report.txt" not in workflow
     assert "live-fixture-reproduction:" in workflow
-    assert "if: github.event_name != 'pull_request'" in workflow
+    # Main pushes and manual runs only: not pull requests, not the weekly schedule.
+    assert "if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'" in workflow
 
     hol_workflow = HOL_WORKFLOW.read_text(encoding="utf-8")
     assert "config: .plugin-scanner.toml" in hol_workflow
+    retention_step = hol_workflow.split("- name: Retain scanner report on failure", 1)[1]
+    assert "if: always()" in retention_step
+    assert "path: ai-plugin-scanner.sarif" in retention_step
+    assert "if-no-files-found: warn" in retention_step
+    assert "continue-on-error" not in hol_workflow, "report retention must not weaken the scan gate"
     assert HOL_CONFIG.is_file(), "missing narrow HOL scanner false-positive policy"
     hol_config = HOL_CONFIG.read_text(encoding="utf-8")
     scanner_section = re.search(
@@ -259,6 +281,17 @@ def main() -> None:
     assert all(not any(token in path for token in "*?[") for path in hol_ignores)
     assert all(not path.startswith("benchmarks/") for path in hol_ignores)
     assert all((ROOT / path).is_file() for path in hol_ignores), "stale HOL suppression path"
+    overrides = re.search(
+        r"(?ms)^\[rules\.severity_overrides\]\s*(.*?)(?=^\[|\Z)", hol_config
+    )
+    hol_overrides = dict(
+        re.findall(r'(?m)^([A-Z0-9_]+)\s*=\s*"([a-z]+)"\s*$', overrides.group(1))
+    ) if overrides else {}
+    # Only the reviewed fs-access capability signal may be downgraded, never dropped.
+    assert hol_overrides == {"DATA_EXFIL_JS_FS_ACCESS": "medium"}, hol_overrides
+    assert "[rules.disabled]" not in hol_config and "disabled =" not in hol_config
+    assert 'cisco_skill_scan: "off"' in hol_workflow
+    assert 'trust_repository_policy: "true"' in hol_workflow
 
     with tempfile.TemporaryDirectory(prefix="security-path-shadow-") as temporary:
         fake_bin = Path(temporary) / "bin"

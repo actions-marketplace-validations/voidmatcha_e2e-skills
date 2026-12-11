@@ -60,14 +60,14 @@ bash scripts/dev/reinstall-skills.sh
 
 `--plan` prints the selected groups and reasons without executing the suites. Shared security, syntax, documentation and contract checks always run during a scoped execution. The selector includes deleted paths and both sides of renames. Shared infrastructure changes, unknown paths or an unavailable comparison select the full suite. Scoped success lists what was omitted and does not claim full validation.
 
-Pull-request CI uses the same selector against the PR base. Main pushes and manual workflow runs execute the full suite. Before a release, run the full suite on the final stable snapshot:
+Pull-request CI uses the same selector against the PR base. Main pushes, a weekly schedule and manual workflow runs execute `--all`. Before a release, run `--all` on the final stable snapshot:
 
 ```bash
-/bin/bash -p scripts/ci/ci-local.sh --full
+/bin/bash -p scripts/ci/ci-local.sh --all
 /bin/bash -p scripts/ci/pre-push-security.sh
 ```
 
-No arguments still run the full suite; `--quiet` changes output only. A scoped run does not replace the release gate, the Linux shipped-script checks or the generator host smoke tests required for relevant behavior changes.
+No arguments still run the full product suite (`--full`); `--quiet` changes output only. `--all` adds two groups that guard no shipped behavior: `legacy`, the mechanism suites of the frozen 2026-10-22 shell scanner oracle (digest-pinned, not the Node product), and `experimental`, repository-only tooling (the `scripts/rotten-green/` assertion flip and the fixed-fault pilot in `scripts/evals/hybrid-check-pilot/`). A scoped run selects either group when its own paths change. A scoped run does not replace the release gate, the Linux shipped-script checks or the generator host smoke tests required for relevant behavior changes.
 
 `ci-local.sh` runs one Node.js stage and resolves Node from `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, or `/bin`. If your Node comes from a version manager (nvm, fnm, asdf), point the gate at it explicitly:
 
@@ -76,6 +76,8 @@ E2E_SKILLS_NODE_BIN="$(command -v node)" /bin/bash -p scripts/ci/ci-local.sh
 ```
 
 The override clears the same checks as the defaults: it must be an absolute path to a regular executable file that is not group- or world-writable and does not live inside the repository. A Node the gate cannot trust fails the stage rather than being used.
+
+The Node scanner suite runs its test files with one worker fewer than the CPU cores, between 2 and 4. On a busy machine, lower it with `E2E_NODE_TEST_CONCURRENCY=2` (any integer from 1 to 16). The `--all` frozen shell-oracle group overlaps at most two independent suite processes and keeps all twelve invocations and their assertions; `python3 scripts/ci/run-frozen-suites.py --workers 1` runs the same inventory serially for diagnosis.
 
 Selected focused checks are listed below. The default gate validates the current product and common harness regressions using local fixtures; historical result replay is a separate opt-in command described under [Benchmark evidence](#benchmark-evidence).
 
@@ -92,6 +94,10 @@ python3 scripts/ci/test-generator-router.py
 python3 scripts/ci/test-external-evidence.py
 python3 scripts/dev/reviewer-contract.py
 ```
+
+### Installed host workflow smoke
+
+The opt-in [first-use host smoke](scripts/evals/host-first-use/README.md) freezes the candidate skills, starts a fresh Codex or Claude process, and checks actual skill/source reads, scanner execution, a positive finding and an unavailable-runtime response. It retains raw transcripts and pre/post input hashes in a new external output directory. `python3 scripts/evals/host-first-use/test_smoke.py` tests the harness offline in ordinary CI; live model calls remain opt-in and consume the selected host's usage. The separate Codex browser canary in that guide verifies an installed candidate skill read and successful official MCP browser calls in a fresh process. It requires caller-owned installation provenance and a prepared disposable project; final model claims alone never pass. These bounded checks do not establish global installation, a GUI restart, complete generation/delegation, or reviewer accuracy. Quota and unavailable-host outcomes remain inconclusive.
 
 ### Reviewer accuracy and behavior validation
 
@@ -177,6 +183,8 @@ Then:
 7. **Keep historical pins immutable.** Archived thin-eval and other study snapshots describe their original actors and inputs. A changed shipped router needs new evidence; do not update an archived pin or redirect its comparison to make an old result cover new bytes.
 
 ## Releases
+
+An npm publish success message can mean the registry accepted the upload while the version is still processing. Retain the release tarball and `npm pack --json` output in the same external directory, then run `python3 scripts/dev/verify-npm-publication.py --pack-json /path/to/npm-pack.json --wait-seconds 180`. Exit 0 requires the public version, its integrity and the `latest` tag to match the prepared tarball; exit 2 means pending or unavailable, and exit 1 means conflicting registry evidence. This check never authenticates, publishes or installs. After it succeeds, install the exact version in a fresh temporary project and run the release smoke before claiming installation works. Do not retry publication just because a version is still processing.
 
 A push to `main` that changes `skills/` is a release. `skills update` offers an update to existing installs whenever the skill folder's content hash on `main` (or `master`) changes, whatever the version says, while Claude Code plugin installs update only when the plugin `version` changes (see the [plugin version management docs](https://code.claude.com/docs/en/plugins-reference#version-management)). Unbumped changes on `main` therefore reach one install path and not the other. Bump the version in all three manifests and all three `SKILL.md` files in the same push, and keep unfinished work on a branch rather than on `main`. Outside user-visible bug fixes and security fixes, aim for at most about one release a week.
 

@@ -4442,7 +4442,7 @@ def assert_empty_catch_best_effort_and_lifecycle_exemptions() -> None:
 
 
 def assert_empty_catch_syntax_requires_semantic_confirmation() -> None:
-    # Soft assertion ownership and outer finally outcome remain unresolved.
+    # Catch outcome remains a candidate; awaited soft calls are independently recognized.
     """Retain true candidates without promoting receiver spelling into P0 proof."""
     with tempfile.TemporaryDirectory(prefix="e2e-reviewer-catch-semantic-") as temp:
         target = Path(temp) / "semantic.spec.ts"
@@ -4476,10 +4476,10 @@ def assert_empty_catch_syntax_requires_semantic_confirmation() -> None:
         target.write_text(source, encoding="utf-8")
         expected_lines = {3, 4, 5, 6, 7, 10, 11, 14, 19, 24}
         for policy in ("p0", "p0-candidate"):
-            # A finally that throws still fails the test, so only the soft
-            # assertion's ownership stays unresolved.
-            result = node_scan(target, {"E2E_SMELL_FAIL_ON": policy}, expected_diagnostics=source_diagnostics(target, [('analysis-unknown', 'softAssertions', 'semantic.spec.ts', 173, "expect.soft(page.getByRole('main'))")]))
-            assert result.returncode == 2, result.stdout  # Exact retained diagnostics take precedence over policy.
+            result = node_scan(target, {"E2E_SMELL_FAIL_ON": policy})
+            assert result.returncode == (1 if policy == "p0-candidate" else 0), result.stdout
+            soft = [finding for finding in result.report["findings"] if finding["patternId"] == "#18"]
+            assert [(finding["line"], finding["severity"], finding["disposition"]) for finding in soft] == [(4, "P1", "candidate")], soft
             assert not canonical_section(result.report, "[P0] #3"), result.stdout
             candidates = canonical_section(result.report, "[P0?][LLM-TRIAGE] #3 Possible empty catch with unresolved test-outcome impact")
             observed_lines = {
@@ -4570,7 +4570,7 @@ def assert_empty_catch_value_conversions_and_aliases_remain_candidates() -> None
 
 
 def assert_empty_catch_attached_assertions_remain_candidates() -> None:
-    # A soft assertion can record failure outside this catch; keep its independent diagnostic.
+    # A soft assertion can record failure outside this catch; keep its independent candidate.
     """Preserve both existing FP guards and attached async assertion candidates."""
     with tempfile.TemporaryDirectory(prefix="e2e-reviewer-oracle-attach-") as temp:
         root = Path(temp)
@@ -4586,8 +4586,10 @@ def assert_empty_catch_attached_assertions_remain_candidates() -> None:
             "});\n",
             encoding="utf-8",
         )
-        result = node_scan(target, {"E2E_SMELL_FAIL_ON": "p0"}, expected_diagnostics=source_diagnostics(target, [('analysis-unknown', 'softAssertions', 'attach.spec.ts', 187, "expect.soft(page.locator('.r'))")]))
-        assert result.returncode == 2, result.stdout
+        result = node_scan(target, {"E2E_SMELL_FAIL_ON": "p0"})
+        assert result.returncode == 0, result.stdout
+        soft = [finding for finding in result.report["findings"] if finding["patternId"] == "#18"]
+        assert [(finding["line"], finding["severity"], finding["disposition"]) for finding in soft] == [(4, "P1", "candidate")], soft
         assert (
             not canonical_section(result.report, "[P0] #3")
         ), result.stdout
@@ -5595,7 +5597,8 @@ def assert_v11_final_boundaries() -> None:
         result = node_scan(promises, {"E2E_SMELL_FAIL_ON": "none"})
         # poll/toPass require a runtime async-contract check in this bounded
         # port. Preserve both source locations as candidates, never confirmed.
-        missing_expect = finding_locations(result.report, "#15", severity="P1", disposition="candidate")
+        # A discarded retry assertion is the P0 instance of #15.
+        missing_expect = finding_locations(result.report, "#15", severity="P0", disposition="candidate")
         assert "promises.spec.ts:3:" in missing_expect
         assert "promises.spec.ts:5:" in missing_expect
         assert "promises.spec.ts:4:" not in missing_expect
@@ -5637,7 +5640,7 @@ def assert_v11_final_boundaries() -> None:
 
         cypress = root / "jquery.cy.ts"
         cypress.write_text(
-            "expect(Cypress.$('[data-cy=missing]')).to.exist;\n",
+            "expect(Cypress.$('[data-cy=missing]')).to.be.ok;\n",
             encoding="utf-8",
         )
         cypress_result = node_scan(cypress, {"E2E_SMELL_FAIL_ON": "p0"})
@@ -5855,11 +5858,15 @@ def assert_v14_product_boundaries() -> None:
         cypress.write_text(
             "const delayMs = 250;\n"
             "cy.wait(delayMs);\n"
-            "cy.findByRole('button', { name: 'Save' }).click();\n",
+            "cy.findByRole('button', { name: 'Save' }).click();\n"
+            "let dynamicDelay = getDelay();\n"
+            "cy.wait(dynamicDelay);\n",
             encoding="utf-8",
         )
         cypress_result = node_scan(cypress, {"E2E_SMELL_FAIL_ON": "none"})
-        assert "variants.cy.ts:2:" in canonical_section(cypress_result.report, "[P1?][LLM-TRIAGE] #9b Possible variable Cypress wait")
+        assert "variants.cy.ts:2:" in canonical_section(cypress_result.report, "[P1] #9b Cypress hard-coded sleep")
+        assert "variants.cy.ts:5:" in canonical_section(cypress_result.report, "[P1?][LLM-TRIAGE] #9b Possible variable Cypress wait")
+        assert "variants.cy.ts:5:" not in canonical_section(cypress_result.report, "[P1] #9b Cypress hard-coded sleep")
         assert not any(item["patternId"] == "#10c" for item in cypress_result.report["findings"]), cypress_result.stdout
 
         computed = root / "computed-cjs.spec.ts"
@@ -6719,7 +6726,11 @@ def assert_ast_tier_honors_hard_exclusions_without_excluding_public_tests() -> N
             encoding="utf-8",
         )
         fake_ast_grep.chmod(0o755)
-        current = node_scan(root, {"E2E_SMELL_FAIL_ON": "none"})
+        # build/, out/ and coverage/ stay excluded, but each TypeScript spec
+        # there is listed as not analysed, so the scan is incomplete.
+        listed = [{"code": "excluded-spec", "detector": "inventory", "file": str((root / name / "generated.spec.ts").resolve())}
+                  for name in ("build", "coverage", "out")]
+        current = node_scan(root, {"E2E_SMELL_FAIL_ON": "none"}, expected_diagnostics=listed)
         locations = finding_locations(current.report, "#15", severity="P1", disposition="confirmed")
         assert len([f for f in current.report["findings"] if f["patternId"] == "#15"]) == 4
         for allowed in [source, public_file, *fixture_named_files]:
@@ -7596,7 +7607,11 @@ def assert_main_inline_contract() -> None:
         assert source.count('\n', 0, item['end']) + 1 == method_line
     assert lines('#17', 'confirmed') == set(range(175,190))
     # Line 46 only closes an optional dialog: not a #5a candidate (round-6 contract).
-    assert contexts.report['counts'] == dict(total=48, p0=0, p1p2=27, triage=21, p0Candidate=0, ast=48, confirmed=27)
+    # Line 150 drops a filtered Locator whose action is commented out: a #8a
+    # review candidate (refinement chains count as discarded Locators).
+    assert contexts.report['counts'] == dict(total=49, p0=0, p1p2=27, triage=22, p0Candidate=1, ast=49, confirmed=27)
+    assert [(item['patternId'], item['line'], item['disposition']) for item in contexts.report['findings']
+            if item['severity'] == 'P0'] == [('#8a', 150, 'candidate')]
     assert lines('#10c', 'candidate') >= {114}
     assert_node_action_vocabulary()
 

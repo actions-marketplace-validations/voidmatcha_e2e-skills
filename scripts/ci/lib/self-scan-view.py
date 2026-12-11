@@ -243,18 +243,23 @@ def verify_original_candidates(source: Path, result: subprocess.CompletedProcess
                       "requirements": ["verify-runtime-binding", "verify-required-test-outcome"]}}
         for pattern, line, column, start, end in (("#5a", 25, 5, 1655, 2185), ("#3", 35, 34, 2233, 2270))
     ]
-    # The pinned original has these five analyzer gaps. The prior pageReads
+    # The pinned original has these six analyzer gaps. catchHandlers records
+    # import-unpinned because `{test}` is destructured from a require() of an
+    # unresolved path (runner membership is incomplete, not 'none'). The prior pageReads
     # gap at editor.fill(payload) was an impossible one-argument Page.fill
     # shape, so the selector-call prefilter now analyzes it without a gap.
+    # The action gap now retains the exact editor.fill(payload) call span;
+    # its unresolved import and all six gaps remain unchanged.
     # Any new or displaced
     # diagnostic needs source review; parse/drift/tool failures never qualify.
-    diagnostic_specs = (("actions", "import-unpinned", None),
+    diagnostic_specs = (("actions", "import-unpinned", 1517),
+                        ("catchHandlers", "import-unpinned", None),
                         ("accessibleNames", "import-unpinned", 543),
                         ("conditionalAssertions", "provenance-unsupported", 1801),
                         ("conditionalAssertions", "import-unpinned", 1920),
                         ("conditionalAssertions", "import-unpinned", 2115))
     # Source positions and ranges are frozen independently of scanner output.
-    locations = {543: (9, 18, 547),
+    locations = {1517: (21, 11, 1537), 543: (9, 18, 547),
                  1801: (26, 99, 1826), 1920: (29, 13, 1926), 2115: (32, 13, 2121)}
     diagnostics = [{"code": code, "detector": detector, "file": file,
                     **({"start": start, "line": locations[start][0],
@@ -275,6 +280,7 @@ def verify_original_candidates(source: Path, result: subprocess.CompletedProcess
     expected = {
         "schema": "e2e-skills-node-scan-v1", "status": "INCOMPLETE", "scope": "static-review",
         "failOn": "p0-candidate", "files": 1,
+        "sourceHashes": [{"file": file, "sha256": FROZEN_SHA256}],
         "compatibility": {"contract": "source-review-v1", "status": "development", "referenceLegacyCallVariants": 69},
         "review": {"required": True, "candidates": 2, "obligations": [], "analysisTasks": tasks},
         "execution": {"complete": False, "exitCode": 2, "incomplete": incomplete, "diagnostics": diagnostics},
@@ -284,7 +290,7 @@ def verify_original_candidates(source: Path, result: subprocess.CompletedProcess
     }
     # The current scanner adds a display-only summary. Keep the frozen
     # findings/diagnostics comparison exact and check that this addition
-    # accounts for those same five unresolved locations.
+    # accounts for those same six unresolved locations.
     if "incompleteSummary" in report:
         grouped = report["incompleteSummary"]
         if (not isinstance(grouped, dict) or type(grouped.get("total")) is not int or
@@ -292,6 +298,7 @@ def verify_original_candidates(source: Path, result: subprocess.CompletedProcess
             raise ViewError("frozen-control incomplete summary is inconsistent")
         expected_groups = {
             ("actions", "import-unpinned"): 1,
+            ("catchHandlers", "import-unpinned"): 1,
             ("accessibleNames", "import-unpinned"): 1,
             ("conditionalAssertions", "import-unpinned"): 2,
             ("conditionalAssertions", "provenance-unsupported"): 1,

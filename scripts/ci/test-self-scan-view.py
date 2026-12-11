@@ -145,11 +145,12 @@ class ViewTests(unittest.TestCase):
 
     def control_report(self):
         file = str(self.fixture)
-        gaps = [("actions", "import-unpinned", None), ("accessibleNames", "import-unpinned", 543),
+        gaps = [("actions", "import-unpinned", 1517), ("catchHandlers", "import-unpinned", None),
+                ("accessibleNames", "import-unpinned", 543),
                 ("conditionalAssertions", "provenance-unsupported", 1801),
                 ("conditionalAssertions", "import-unpinned", 1920),
                 ("conditionalAssertions", "import-unpinned", 2115)]
-        locations = {543: (9, 18, 547),
+        locations = {1517: (21, 11, 1537), 543: (9, 18, 547),
                      1801: (26, 99, 1826), 1920: (29, 13, 1926), 2115: (32, 13, 2121)}
         identity = [HELPER.FROZEN_SHA256, file, "conditionalAssertions", "provenance-unsupported", 1801, 1826]
         digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
@@ -162,6 +163,7 @@ class ViewTests(unittest.TestCase):
         return {
             "schema": "e2e-skills-node-scan-v1", "status": "INCOMPLETE", "scope": "static-review",
             "failOn": "p0-candidate", "files": 1, "coverage": {"complete": False},
+            "sourceHashes": [{"file": file, "sha256": HELPER.FROZEN_SHA256}],
             "compatibility": {"contract": "source-review-v1", "status": "development", "referenceLegacyCallVariants": 69},
             "review": {"required": True, "candidates": 2, "obligations": [], "analysisTasks": [task]},
             "execution": {"complete": False, "exitCode": 2,
@@ -247,7 +249,7 @@ class ViewTests(unittest.TestCase):
                 verify(changed)
         for field, value in [("line", 22), ("column", 12), ("end", 1524), ("end", True)]:
             changed = copy.deepcopy(valid)
-            changed["execution"]["diagnostics"][1][field] = value
+            changed["execution"]["diagnostics"][0][field] = value
             with self.subTest(position=field), self.assertRaises(HELPER.ViewError):
                 verify(changed)
         for field, value in [("taskId", "analysis-sha256:forged"), ("sourceSha256", "0" * 64),
@@ -312,15 +314,34 @@ class ViewTests(unittest.TestCase):
             with self.subTest(output=output), self.assertRaises(HELPER.ViewError):
                 HELPER.verify_original_candidates(self.source, subprocess.CompletedProcess([], 2, output))
 
+    def test_source_hash_must_identify_only_the_exact_frozen_input(self):
+        report = self.control_report()
+        verify = lambda value: HELPER.verify_original_candidates(
+            self.source, subprocess.CompletedProcess([], 2, json.dumps(value)))
+        verify(report)
+        for value in (None, [], {},
+                      [{"file": str(self.fixture), "sha256": "0" * 64}],
+                      [{"file": "/other.spec.ts", "sha256": HELPER.FROZEN_SHA256}],
+                      report["sourceHashes"] * 2,
+                      [{**report["sourceHashes"][0], "extra": True}]):
+            changed = copy.deepcopy(report)
+            changed["sourceHashes"] = value
+            with self.subTest(value=value), self.assertRaises(HELPER.ViewError):
+                verify(changed)
+        del report["sourceHashes"]
+        with self.assertRaises(HELPER.ViewError):
+            verify(report)
+
     def test_additive_incomplete_summary_must_account_for_frozen_diagnostics(self):
         report = self.control_report()
         file = str(self.fixture)
-        report["incompleteSummary"] = {"total": 5, "groups": [
+        report["incompleteSummary"] = {"total": 6, "groups": [
             {"detector": detector, "code": code, "count": count,
              "topFiles": [{"file": file, "count": count}],
              "hint": "This code was not checked.", "specificHint": True}
             for detector, code, count in (
                 ("actions", "import-unpinned", 1),
+                ("catchHandlers", "import-unpinned", 1),
                 ("accessibleNames", "import-unpinned", 1),
                 ("conditionalAssertions", "import-unpinned", 2),
                 ("conditionalAssertions", "provenance-unsupported", 1),
@@ -331,7 +352,7 @@ class ViewTests(unittest.TestCase):
         verify(report)
         for change in ("total", "count", "file", "hint", "specific", "missing"):
             changed = copy.deepcopy(report)
-            if change == "total": changed["incompleteSummary"]["total"] = 4
+            if change == "total": changed["incompleteSummary"]["total"] = 5
             elif change == "count": changed["incompleteSummary"]["groups"][0]["count"] = 2
             elif change == "file": changed["incompleteSummary"]["groups"][0]["topFiles"][0]["file"] = "/other"
             elif change == "hint": changed["incompleteSummary"]["groups"][0]["hint"] = "Safe."

@@ -14,9 +14,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: HOL Plugin Scanner
-        uses: hashgraph-online/ai-plugin-scanner-action@b5ded48595ed489e35f2b92f7fb32e3b16960417 # v1 / v1.2.265
+        # The action pins plugin-scanner (3.61.0) and cisco-ai-skill-scanner (2.0.12)
+        # in its own version files, so a Dependabot bump of this SHA bumps both.
+        uses: hashgraph-online/ai-plugin-scanner-action@6ed3f34b07bbd674da934c532cc7473ab6365d29 # v1.2.821
         with:
           plugin_dir: "."
           mode: scan
@@ -25,9 +29,23 @@ jobs:
           format: sarif
           upload_sarif: true
           config: .plugin-scanner.toml
-          # Cisco findings inside IntegrationResult are not path-rebased by
-          # plugin-scanner==2.0.864, so exact ignore_paths cannot reliably suppress
-          # its reviewed false positives on documented skill network capability.
-          # Keep this category off until that behavior is revalidated. Repository
-          # security gates and the other HOL checks remain enabled.
+          # Since action v1.2.821 the repository config only affects the verdict
+          # when this is true; without it the reviewed exceptions in
+          # .plugin-scanner.toml (test fixtures with fake credentials, eval in
+          # tests) are ignored and the job fails on them.
+          trust_repository_policy: "true"
+          # Cisco skill scan stays off: with install_cisco false it never runs,
+          # and its "unavailable" result has no file location, which GitHub code
+          # scanning rejects on SARIF upload. Turning it on needs install_cisco
+          # and a fresh review of its findings first.
           cisco_skill_scan: "off"
+          cisco_policy: balanced
+
+      - name: Retain scanner report on failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hol-plugin-scanner-report
+          path: ai-plugin-scanner.sarif
+          if-no-files-found: warn
+          retention-days: 14

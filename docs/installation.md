@@ -3,13 +3,23 @@
 
 ## Recommended setup
 
-Install the three skills with the one [skills CLI command](../README.md#2-install-the-skills): `npx --yes skills@1.5.21 add voidmatcha/e2e-skills -g --all`, or `--skill '*' -g -a <agent>` for one agent. Reviewing and fixing a failing test (`e2e-debugger`) then work in any supported agent. For test generation in Claude Code or Codex, also run `npx --no-install playwright init-agents --loop=claude` (or `--loop=codex`) once in your Playwright project and approve its MCP server, as the [README](../README.md#test-generation-one-time-project-setup) and [Manual generator setup](#manual-generator-setup) below describe. Alternatively, the [e2e-skills installer](#cli-installer) installs the three skills for the selected host and, when a project is supplied, prepares the official Playwright agents and project MCP configuration for you.
+Install the three skills with the [skills CLI command](../README.md#install-the-skills) for your agent: `npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.10.3 --skill '*' -g -a claude-code` (Claude Code), `-a codex` (Codex) or `-a <agent>` for another supported agent. The `#v3.10.3` ref installs that release tag rather than the moving `main` branch, so the copies match the pinned scanner and `e2e-skills doctor` reports them as current; when you update, change the tag and the scanner version together. `-g --all` installs for every supported agent but creates a dot-directory in your home folder for each of about 50 agents. Reviewing and fixing a failing test (`e2e-debugger`) then work in any supported agent. For test generation in Claude Code or Codex, also run `npx --no-install playwright init-agents --loop=claude` (or `--loop=codex`) once in your Playwright project and approve its MCP server, as the [README](../README.md#install-the-skills) and [Manual generator setup](#manual-generator-setup) below describe. Alternatively, the [e2e-skills installer](#cli-installer) installs the three skills for the selected host and, when a project is supplied, prepares the official Playwright agents and project MCP configuration for you.
 
 After installation, run the printed diagnostic command when authorized for that exact command. If needed, restart the host yourself, complete project trust and MCP approval, then ask the agent to resume verification in the new session. It reports installation, server tools, session tools and approval separately. It must see `generator_write_test` in the active session before proceeding with generation. Installation does not create your application, its API or database, install project dependencies or browsers, or run tests.
 
 The installer requires Node.js 22.20+ with npm and npx at standard system or Homebrew locations. Node.js 24 LTS is recommended. Project setup also requires Playwright already installed in the project or workspace, plus an existing playwright.config.* file. It stops on conflicting configuration instead of overwriting it. Review the checkout and proposed project command before execution.
 
-The reviewer includes its Node scanner and pinned TypeScript parser. Scanning, including the check after generation, requires Node.js 22+ at a standard system or Homebrew location; it does not require ripgrep, ast-grep or Python. See the [scanner prerequisites](../skills/e2e-reviewer/references/scanner-workflow.md#phase-1-mechanical-scan).
+The reviewer includes its Node scanner and pinned TypeScript parser. Scanning, including the check after generation, requires Node.js 22+ at a standard system or Homebrew location (`/opt/homebrew/bin/node`, `/usr/local/bin/node`, `/usr/bin/node` or `/bin/node`), or at the absolute path in `E2E_SKILLS_NODE_BIN` for a version-manager install such as nvm (`export E2E_SKILLS_NODE_BIN="$(node -p process.execPath)"`); `e2e-skills doctor` checks it; it does not require ripgrep, ast-grep or Python. See the [scanner prerequisites](../skills/e2e-reviewer/references/scanner-workflow.md#phase-1-mechanical-scan).
+
+When no Node.js 22+ is at those paths and `E2E_SKILLS_NODE_BIN` is unset or unusable, `e2e-skills doctor` looks read-only in the usual version-manager folders under your home directory (nvm, fnm, volta, mise and asdf). It considers only a release folder named 22 or newer whose real file is a regular executable owned by you or root that group and other users cannot write, runs only `--version` on it, and prints the exact line to add to your shell profile, for example `export E2E_SKILLS_NODE_BIN="<home>/.nvm/versions/node/v24.1.0/bin/node"`, with `<home>` spelled out as the absolute path of your home directory. It never sets the variable; start your agent from a new shell after adding it. When the scanner itself cannot find Node.js, its exit 2 (INCOMPLETE) message names any older `node` it found at a standard path and points to `e2e-skills doctor`.
+
+Platform notes for the scanner (`/bin/bash -p .../scan.sh`):
+
+- Ubuntu and Debian: the distribution `nodejs` package can be older than 22 (Ubuntu 24.04 ships 18.19), and the scanner then stops with INCOMPLETE. Install Node.js 22+ at `/usr/local/bin/node` or `/usr/bin/node` (for example from the official Node.js binaries), or point `E2E_SKILLS_NODE_BIN` at a version-manager install.
+- Alpine: there is no `bash` by default; running the scanner then fails with `/bin/bash: not found` (exit 127). Install it with `apk add bash`. Running `scan.sh` with `sh` is not supported.
+- NixOS: there is no `/bin/bash`, so the bundled scripts do not run as shipped. Use a container or a distribution with `/bin/bash`.
+- macOS 12 and older: these do not ship `realpath`; the scanner no longer needs it. It has not been tested on macOS 12 itself, and you still need a Node.js 22+ build that runs there.
+- Without `python3`, the reviewer's optional page-object lookup helper is skipped; the review continues with manual checks.
 
 The installer and portable probe runner also use Node.js. The source-checkout registered-adapter pilot still uses Python; its reference describes the required interpreter.
 
@@ -18,7 +28,7 @@ After this setup, do not repeat the manual steps below. They are alternatives fo
 ## Direct installer commands
 
 ```bash
-git clone https://github.com/voidmatcha/e2e-skills.git
+git clone --branch v3.10.3 --depth 1 https://github.com/voidmatcha/e2e-skills.git
 cd e2e-skills
 bash install.sh --host codex --project /path/to/playwright-project
 ```
@@ -30,16 +40,20 @@ Use `--host claude` for Claude Code. `--project` names the directory containing 
 The npm CLI installs the same skills without a repository clone. Preview the changes, then install and diagnose the selected host:
 
 ```bash
-npx --yes --package=@voidmatcha/e2e-skills-scanner@3.8.0 e2e-skills install --host codex --project /path/to/playwright-project --dry-run
-npx --yes --package=@voidmatcha/e2e-skills-scanner@3.8.0 e2e-skills install --host codex --project /path/to/playwright-project
-npx --yes --package=@voidmatcha/e2e-skills-scanner@3.8.0 e2e-skills doctor --host codex --project /path/to/playwright-project
+npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.3 e2e-skills install --host codex --project /path/to/playwright-project --dry-run
+npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.3 e2e-skills install --host codex --project /path/to/playwright-project
+npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.3 e2e-skills doctor --host codex --project /path/to/playwright-project
 ```
 
 Use `--host claude` for Claude Code. Installation reuses the host installer described above; it does not create a project or install its dependencies or browsers. The default `doctor` checks project and user agent registrations and MCP configuration, returning candidate paths, missing requirements and next steps without executing project code. With `--project`, it also lists the `playwright.config.*` files it finds (in a monorepo, candidates in subdirectories) with their owning package, names a missing `e2e-reviewer` as the step the generator's scanner gate needs, and reports whether `eslint-plugin-playwright` is listed as an optional recommendation; it reads these files as data and never loads the config. A discovered registration is `PRESENT_UNVERIFIED`: active-session tools and approvals remain unknown.
 
-Existing skill copies must match the package exactly. Older versions and local edits are preserved and stop installation; review the reported paths before retrying.
+Existing skill copies must match the package exactly. Older versions and local edits are preserved and stop installation; the error names the installed and bundled versions. `doctor` reports such a copy as `FOREIGN_OR_MODIFIED` with its `installed_version` and `bundled_version`: the host still loads it, and to replace it with the bundled copy you move its directory away, then run `install` again.
+
+`doctor` prints its JSON report on stdout, then a short plain-language summary on stderr: one line per skill, what test generation still needs, and the numbered next steps. Piping stdout to a JSON tool is unaffected. If you installed the Claude Code plugin instead of the skill copies, `doctor --host claude` reads the plugin's skills as installed (`plugin_skills` in the JSON) and tells you not to run `install` as well, because Claude Code would load each skill twice. A plugin whose skill version differs from this package, or that is disabled in `enabledPlugins`, is not counted as providing the skill (the first is a requirement that says to update the plugin). A copy installed with the README `skills add ... -a claude-code` command (only `~/.claude/skills`) is complete for Claude Code too; `doctor` does not ask for the Codex path `~/.agents/skills` then, and marks it with `satisfied_by` in the JSON. In the summary `~` stands for your home directory, except inside the quoted command, which keeps the full path so you can copy it.
 
 The `playwright-debugger` and `cypress-debugger` skills were removed from the bundle. Neither the installer nor `doctor` deletes a copy left by an older install: the installer prints a warning for each one, and `doctor` lists it as a `REMOVED_SKILL_COPY` warning without changing its exit status. Remove such a copy yourself if you no longer use it, for example `npx --yes skills@1.5.21 remove playwright-debugger -g`. To debug and safely fix a failing test, use `e2e-debugger`, which includes the [failure-handling rules](test-authoring-memo.md#failure-handling) without instruction-file setup; for a test made green by weakening it, use `e2e-reviewer`.
+
+Version 3.10.2 adds `capabilities.scan`, `capabilities.review` and `capabilities.generation` to the doctor JSON, each with `status`, `blockers` and `session`. `FILES_READY` checks the files and runtime only; active-session loading remains `UNKNOWN`. Missing generation setup does not block a verified reviewer. Review blockers include an unavailable scanner runtime, a missing or modified reviewer, and conflicting reviewer copies. Same-version plugin copies are checked by content, not just version. The `session_configuration` section records observed enable/disable rules, invalid or unreadable configuration paths and explicit `NOT_RUN` runtime probes; it does not attest the active session. Existing aggregate requirements and exit codes are unchanged. Restart only when the session cannot load the installed skill or a configuration change requires it; carry the project, E2E folder, host, release, completed steps and limitations into the next session as described in [SETUP.md](../SETUP.md).
 
 For a trusted project, explicitly add `--check-server` to `doctor` to start the configured MCP server and check `initialize` and `tools/list`. That check executes project code; it does not invoke MCP tools, launch a browser or run tests. A successful server check does not prove active-session readiness. Complete host restart, project trust and tool approval yourself where needed.
 
@@ -47,14 +61,22 @@ The same entry point forwards `scan PATH` to the existing scanner and `check ...
 
 ## Optional memo and failure policy
 
-The [test-authoring memo](test-authoring-memo.md) and the [test-failure policy](test-failure-policy.md) are not installed by `install` and not checked by `doctor`. To write them into a project's `CLAUDE.md` or `AGENTS.md` without pasting by hand, ask for them explicitly:
+The [test-authoring memo](test-authoring-memo.md) and the [test-failure policy](test-failure-policy.md) are optional. They are not installed by `install` and not checked by `doctor`.
+
+To add the memo, copy the [memo block](test-authoring-memo.md#the-memo) into your project's `AGENTS.md` (Codex) or `CLAUDE.md` (Claude Code), keeping existing instructions, or insert it from the project directory (Node.js 22+). Use `--host claude` for `CLAUDE.md` and `--dry-run` to preview; the command writes the memo, not skills:
 
 ```bash
-npx --yes --package=@voidmatcha/e2e-skills-scanner@3.8.0 e2e-skills guidance --host claude --project /path/to/project --memo --policy --dry-run
-npx --yes --package=@voidmatcha/e2e-skills-scanner@3.8.0 e2e-skills guidance --host claude --project /path/to/project --memo --policy
+npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.3 e2e-skills guidance --host codex --project . --memo
 ```
 
-`--memo`, `--policy` or both are required. `--host claude` writes `CLAUDE.md` and `--host codex` writes `AGENTS.md` in the `--project` directory, creating the file if it is missing. Each text is inserted unchanged between two HTML comments, such as `<!-- e2e-skills:test-authoring-memo sha256=... -->` and `<!-- /e2e-skills:test-authoring-memo -->`. A new instruction file and its blocks are `CREATED`; a new block in an existing file is `ADDED`. A rerun leaves a matching block alone (`CURRENT`) or replaces the owned block, including its opening hash marker, when it differs (`UPDATED`). Content outside the owned block is preserved. The command refuses a symlinked, hard-linked or non-regular instruction file and malformed markers, and writes nothing in that case. `--dry-run` prints the JSON report, including the text it would insert, and writes nothing.
+The full options are below. To write them into a project's `CLAUDE.md` or `AGENTS.md` without pasting by hand, ask for them explicitly:
+
+```bash
+npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.3 e2e-skills guidance --host claude --project /path/to/project --memo --policy --dry-run
+npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.3 e2e-skills guidance --host claude --project /path/to/project --memo --policy
+```
+
+`--memo`, `--policy` or both are required. `--host claude` writes `CLAUDE.md` and `--host codex` writes `AGENTS.md` in the `--project` directory, creating the file if it is missing. Each text is inserted unchanged between two HTML comments, such as `<!-- e2e-skills:test-authoring-memo sha256=... -->` and `<!-- /e2e-skills:test-authoring-memo -->`. A new instruction file and its blocks are `CREATED`; a new block in an existing file is `ADDED`. A rerun leaves a matching block alone (`CURRENT`) or replaces the owned block, including its opening hash marker, when it differs (`UPDATED`). Content outside the owned block is preserved. The command refuses a symlinked, hard-linked or non-regular instruction file and malformed markers, and writes nothing in that case. `--dry-run` prints the JSON report, including the text it would insert, and writes nothing; the statuses in a dry-run report describe what a real run would do. After the JSON, one line on stderr says in plain words whether the file was created, updated, left unchanged or, in a dry run, not written.
 
 ## First Playwright project
 
@@ -89,7 +111,7 @@ A successful check verifies the server's advertised tools, including `generator_
 
 ## Manual generator setup
 
-If you installed only the skills or plugin, run the steps below yourself, or use the [e2e-skills installer](#cli-installer) with `--project` to prepare them. The generator skill itself installs nothing and changes no agent or MCP configuration.
+If you installed only the skills or plugin, run the steps below yourself. With a skills CLI install you can use the [e2e-skills installer](#cli-installer) with `--project` instead; with the Claude Code plugin, prefer the manual steps, because the installer also copies the skills and Claude Code would then load each one twice. The generator skill itself installs nothing and changes no agent or MCP configuration.
 
 ### Claude Code
 

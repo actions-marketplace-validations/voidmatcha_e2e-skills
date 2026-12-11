@@ -36,6 +36,8 @@ export function createReceivers(bytes, filename, { scope } = {}) {
         (ts.isPropertyAssignment(item) || ts.isShorthandPropertyAssignment(item)) &&
         (ts.isIdentifier(item.name) || ts.isStringLiteral(item.name)) && item.name.text !== fixture)) overridden = true;
     });
+    // test.use() in a module imported for its side effects applies here too.
+    if (!overridden && typeof scope?.sideEffectUse === 'function' && scope.sideEffectUse(filename, fixture)) overridden = true;
     useOverrides.set(fixture, overridden);
     return overridden;
   }
@@ -387,6 +389,54 @@ export function createReceivers(bytes, filename, { scope } = {}) {
     memberOnly.set(symbol, only);
     return only;
   }
+  // A member read on a same-file object literal that objectField() declined:
+  // proven only for a closed literal of plain keys whose binding is a const
+  // read solely as `binding.<member>`. A spread, accessor, method, computed
+  // or duplicate key, an alias, an escape (fill(state, page)) or a write
+  // leaves the read unresolved instead of a module-level 'none'.
+  function literalOf(node, depth = 0) {
+    node = unwrap(node);
+    if (depth > 8) return null;
+    if (ts.isIdentifier(node)) {
+      const symbol = checker.getSymbolAtLocation(node);
+      const declaration = symbol?.declarations?.length === 1 ? symbol.declarations[0] : null;
+      if (!declaration || !ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name) || !declaration.initializer) return null;
+      const initial = unwrap(declaration.initializer);
+      if (ts.isObjectLiteralExpression(initial)) return { object: initial, open: !(declaration.parent.flags & ts.NodeFlags.Const) ||
+        isWritten(source, checker, symbol, { properties: true }) || !readsOnlyMembers(symbol, declaration.name) };
+      const aliased = (ts.isIdentifier(initial) || ts.isPropertyAccessExpression(initial)) && literalOf(initial, depth + 1);
+      return aliased ? { object: aliased.object, open: true } : null;
+    }
+    if (!ts.isPropertyAccessExpression(node) || node.questionDotToken) return null;
+    const parent = literalOf(node.expression, depth + 1);
+    if (!parent) return null;
+    const entry = parent.object?.properties.find(item => item.name && (ts.isIdentifier(item.name) || ts.isStringLiteral(item.name)) &&
+      item.name.text === node.name.text);
+    const value = entry && ts.isPropertyAssignment(entry) && unwrap(entry.initializer);
+    return value && ts.isObjectLiteralExpression(value) ? { object: value, open: parent.open || !closedLiteral(parent.object, node.name.text) } :
+      parent.open || !closedLiteral(parent.object, node.name.text) ? { object: null, open: true } : null;
+  }
+  function closedLiteral(object, name) {
+    if (!object) return false;
+    let matches = 0;
+    for (const item of object.properties) {
+      if (!(ts.isPropertyAssignment(item) || ts.isShorthandPropertyAssignment(item)) ||
+          ts.isComputedPropertyName(item.name)) return false;
+      if ((ts.isIdentifier(item.name) || ts.isStringLiteral(item.name)) && item.name.text === name) {
+        if (ts.isShorthandPropertyAssignment(item)) return false;
+        matches++;
+      }
+    }
+    return matches <= 1;
+  }
+  function literalMember(node) {
+    const owner = literalOf(node.expression);
+    if (!owner) return null;
+    const name = node.name.text;
+    if (owner.open || !closedLiteral(owner.object, name)) return result('unknown', ['object literal member is not proven']);
+    const entry = owner.object.properties.find(item => item.name.text === name);
+    return entry ? expression(entry.initializer) : result('none');
+  }
   // Every destructuring of the fixture name in this file (tests and hooks
   // share one test-scoped value) binds an unwritten name read only as
   // `binding.<member>`.
@@ -459,6 +509,28 @@ export function createReceivers(bytes, filename, { scope } = {}) {
       else return result('unknown', ['summary chain does not apply to the argument']);
     }
     return result(kind);
+  }
+  // The extension a fixture definition belongs to: the callback (or the
+  // first element of its `[fn, options]` tuple, or a method) is the value of
+  // a literal-keyed property of the only argument of a non-optional
+  // `<base>.extend({...})` call. Anything else is null.
+  function fixtureDefinition(callback) {
+    if (!(ts.isArrowFunction(callback) || ts.isFunctionExpression(callback) || ts.isMethodDeclaration(callback))) return null;
+    let entry = callback;
+    if (!ts.isMethodDeclaration(callback)) {
+      let value = callback;
+      if (ts.isArrayLiteralExpression(callback.parent) && callback.parent.elements[0] === callback) value = callback.parent;
+      entry = value.parent;
+      if (!ts.isPropertyAssignment(entry) || entry.initializer !== value) return null;
+    }
+    if (!entry.name || !(ts.isIdentifier(entry.name) || ts.isStringLiteral(entry.name))) return null;
+    const object = entry.parent;
+    if (!ts.isObjectLiteralExpression(object)) return null;
+    const call = object.parent;
+    if (!ts.isCallExpression(call) || call.questionDotToken || call.arguments.length !== 1 || call.arguments[0] !== object) return null;
+    const access = member(call.expression);
+    if (!access || access.name !== 'extend' || call.expression.questionDotToken) return null;
+    return { name: entry.name.text, base: access.object, call };
   }
   // ---- `this` inside a class body ----
   // The class whose instance `this` is: the nearest non-arrow function is a
@@ -709,6 +781,157 @@ export function createReceivers(bytes, filename, { scope } = {}) {
       return entries.length === 0 || entries.length === 1 && plainLiteral(entries[0].initializer);
     });
   }
+  // `rows.forEach(row => ...)` (also map/filter/some/every/find/...) where
+  // `rows` is `await <Locator>.all()` or a never-written same-function const
+  // bound to it: the callback's first parameter is one of those Locators.
+  const ROW_METHODS = new Set(['forEach', 'map', 'filter', 'some', 'every', 'find', 'findLast', 'flatMap']);
+  function iteratedRow(declaration) {
+    const fn = declaration.parent;
+    if (fn.parameters[0] !== declaration || declaration.type || declaration.dotDotDotToken || declaration.initializer ||
+        !ts.isIdentifier(declaration.name) || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) return null;
+    const call = fn.parent;
+    if (!ts.isCallExpression(call) || call.questionDotToken || call.arguments[0] !== fn) return null;
+    const method = member(call.expression);
+    if (!method || !ROW_METHODS.has(method.name) || call.expression.questionDotToken) return null;
+    let list = unwrap(method.object);
+    if (ts.isIdentifier(list)) {
+      const symbol = checker.getSymbolAtLocation(list);
+      const binding = symbol?.declarations?.length === 1 ? symbol.declarations[0] : null;
+      if (!binding || !ts.isVariableDeclaration(binding) || !binding.initializer || !ts.isIdentifier(binding.name) ||
+          !(binding.parent.flags & ts.NodeFlags.Const) || isWritten(source, checker, symbol, { properties: true })) return null;
+      list = unwrap(binding.initializer);
+    }
+    const awaited = ts.isAwaitExpression(list) && unwrap(list.expression);
+    const all = awaited && ts.isCallExpression(awaited) && !awaited.questionDotToken && !awaited.arguments.length && member(awaited.expression);
+    if (all?.name !== 'all' || awaited.expression.questionDotToken) return null;
+    const owner = expression(all.object);
+    if (!owner.complete) return owner;
+    return owner.kind === 'locator' ? result('locator') : owner.kind === 'locator-type' ? result('locator-type') : null;
+  }
+  // A lexical let can preserve its initializer's receiver identity only after
+  // that statement has executed in this block. Closure execution and var
+  // hoisting need control-flow proof that this bounded alias rule does not do.
+  let dynamicLexicalScope;
+  function hasDynamicLexicalScope() {
+    // Direct eval can assign a let without an AST write site; with can replace
+    // lexical lookup. Reject this new proof anywhere in such a source file,
+    // including shadowed eval calls, instead of interpreting dynamic code.
+    if (dynamicLexicalScope === undefined) {
+      dynamicLexicalScope = false;
+      walk(source, item => {
+        const callee = ts.isCallExpression(item) && unwrap(item.expression);
+        if (ts.isWithStatement(item) || callee && ts.isIdentifier(callee) && callee.text === 'eval')
+          dynamicLexicalScope = true;
+      });
+    }
+    return dynamicLexicalScope;
+  }
+  function initializedLetAt(declaration, node) {
+    if (hasDynamicLexicalScope()) return false;
+    const list = declaration.parent, statement = list?.parent;
+    if (!ts.isVariableDeclarationList(list) || !(list.flags & ts.NodeFlags.Let) ||
+        !statement || !ts.isVariableStatement(statement) ||
+        !(ts.isBlock(statement.parent) || ts.isSourceFile(statement.parent)) ||
+        statement.end > node.getStart(source) ||
+        ts.getContainingFunction(declaration) !== ts.getContainingFunction(node)) return false;
+    // A declaration in an enclosing block dominates a later read in a child
+    // block of the same function. Sibling blocks and closures stay unresolved.
+    for (let parent = node.parent; parent; parent = parent.parent)
+      if (parent === statement.parent) return true;
+    return false;
+  }
+  // A deliberately narrow lifecycle proof: an uninitialized suite-local let
+  // receives a Page/Locator at the first statement of one direct beforeEach.
+  // Only direct hooks/tests in that same suite may read it; no escaping aliases,
+  // property mutations, conditional setup or cross-suite assumptions are used.
+  function hookInitializedAt(symbol, declaration, node) {
+    if (hasDynamicLexicalScope() || !declaration || !ts.isVariableDeclaration(declaration) ||
+        !ts.isIdentifier(declaration.name) || declaration.initializer ||
+        !ts.isVariableDeclarationList(declaration.parent) || !(declaration.parent.flags & ts.NodeFlags.Let) ||
+        !ts.isVariableStatement(declaration.parent.parent) ||
+        isWritten(source, checker, symbol, { properties: true, propertyOnly: true })) return null;
+    const owner = declaration.parent.parent.parent;
+    function registration(fn, method) {
+      if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) || !ts.isBlock(fn.body) || fn.asteriskToken) return null;
+      const call = fn.parent;
+      if (!ts.isCallExpression(call) || call.questionDotToken || call.arguments.at(-1) !== fn ||
+          !ts.isExpressionStatement(call.parent)) return null;
+      const callee = unwrap(call.expression), access = member(callee);
+      const root = method ? access?.name === method && ts.isPropertyAccessExpression(callee) &&
+        !callee.questionDotToken && access.object : callee;
+      if (!root || !officialExport(root, 'test')) return null;
+      if (method === 'beforeEach' ? call.arguments.length !== 1 :
+          call.arguments.length !== 2 || !ts.isStringLiteral(unwrap(call.arguments[0]))) return null;
+      return { fn, call, owner: call.parent.parent };
+    }
+    if (!ts.isSourceFile(owner)) {
+      if (!ts.isBlock(owner)) return null;
+      const suite = registration(owner.parent, 'describe');
+      if (!suite || !ts.isSourceFile(suite.owner) || suite.fn.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)) return null;
+    }
+    const fn = ts.getContainingFunction(node);
+    const use = registration(fn, null) ?? registration(fn, 'beforeEach');
+    if (!use || use.owner !== owner) return null;
+    let assignment = null, safe = true;
+    walk(source, item => {
+      if (!safe || !ts.isIdentifier(item) || item === declaration.name) return;
+      if (checker.getSymbolAtLocation(item) !== symbol &&
+          !(ts.isShorthandPropertyAssignment(item.parent) && checker.getShorthandAssignmentValueSymbol(item.parent) === symbol)) return;
+      const parent = item.parent;
+      if (ts.isBinaryExpression(parent) && parent.left === item && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        if (assignment) safe = false;
+        assignment = parent;
+      } else if (!ts.isPropertyAccessExpression(parent) || parent.expression !== item || parent.questionDotToken ||
+          !ts.isCallExpression(parent.parent) || parent.parent.expression !== parent || parent.parent.questionDotToken) safe = false;
+    });
+    if (!safe || !assignment || !ts.isExpressionStatement(assignment.parent)) return null;
+    const hook = registration(ts.getContainingFunction(assignment), 'beforeEach');
+    if (!hook || hook.owner !== owner || (!registration(fn, null) && fn !== hook.fn) ||
+        assignment.parent !== hook.fn.body.statements[0] ||
+        declaration.parent.parent.end > hook.call.getStart(source) ||
+        (fn === hook.fn && assignment.end >= node.getStart(source))) return null;
+    // An initializer can depend on the hook's official fixtures, but cannot
+    // recursively read the very binding whose initialization we are proving.
+    let recursive = false;
+    walk(assignment.right, item => {
+      if (ts.isIdentifier(item) && checker.getSymbolAtLocation(item) === symbol) recursive = true;
+    });
+    if (recursive) return null;
+    // The source fixture is another alias of the assigned object. Do not
+    // prove the suite binding while that fixture can escape or be used to
+    // obtain an alias elsewhere. Limit origins to direct hook fixtures and
+    // conservatively reject other uses of the same fixture in this source.
+    let origin = unwrap(assignment.right);
+    while (true) {
+      if (ts.isAwaitExpression(origin)) { origin = unwrap(origin.expression); continue; }
+      const access = ts.isCallExpression(origin) && member(origin.expression);
+      if (access) { origin = unwrap(access.object); continue; }
+      break;
+    }
+    const originSymbol = ts.isIdentifier(origin) && checker.getSymbolAtLocation(origin);
+    const originDeclaration = originSymbol?.declarations?.length === 1 && originSymbol.declarations[0];
+    if (!originDeclaration || !ts.isBindingElement(originDeclaration) ||
+        originDeclaration.parent.parent !== hook.fn.parameters[0]) return null;
+    const fixtureName = (originDeclaration.propertyName ?? originDeclaration.name).text;
+    if (!['page', 'context', 'browser'].includes(fixtureName)) return null;
+    const fixtureSymbols = new Set([originSymbol]), fixtureNames = new Set([originDeclaration.name]);
+    walk(source, item => {
+      if (ts.isBindingElement(item) && (item.propertyName ?? item.name).text === fixtureName && ts.isIdentifier(item.name)) {
+        fixtureSymbols.add(checker.getSymbolAtLocation(item.name));
+        fixtureNames.add(item.name);
+      }
+    });
+    let escaped = false;
+    walk(source, item => {
+      if (!ts.isIdentifier(item) || item === origin || fixtureNames.has(item)) return;
+      const binding = ts.isShorthandPropertyAssignment(item.parent) ?
+        checker.getShorthandAssignmentValueSymbol(item.parent) : checker.getSymbolAtLocation(item);
+      if (binding && fixtureSymbols.has(binding)) escaped = true;
+    });
+    if (escaped) return null;
+    const value = expression(assignment.right);
+    return value.complete && ['page', 'locator'].includes(value.kind) ? value : null;
+  }
   function provenance(node) {
     if (diagnostics.length || !scope) return result('unknown', ['valid source and pinned scope are required']);
     node = unwrap(node);
@@ -719,8 +942,14 @@ export function createReceivers(bytes, filename, { scope } = {}) {
       if (ts.isIdentifier(node)) {
         const symbol = checker.getSymbolAtLocation(node);
         const declaration = symbol?.declarations?.length === 1 ? symbol.declarations[0] : null;
+        // Let provenance depends on the read's position and execution scope;
+        // a prior successful read must not prove a TDZ or closure read.
+        if (symbol && declaration && ts.isVariableDeclaration(declaration) &&
+            declaration.parent.flags & ts.NodeFlags.Let) useSiteDependent.add(symbol);
         if (symbol && assumptions.has(symbol)) { cutoffs++; return result(assumptions.get(symbol)); }
         if (symbol && isWritten(source, checker, symbol, { properties: true })) {
+          const hook = hookInitializedAt(symbol, declaration, node);
+          if (hook) return hook;
           const reassigned = reassignedLocator(symbol, declaration);
           return reassigned ?? result('unknown', ['mutable receiver binding']);
         }
@@ -729,10 +958,29 @@ export function createReceivers(bytes, filename, { scope } = {}) {
           if (argument) return argument;
           const kind = annotation(declaration.type);
           if (kind) return result(kind);
+          const row = iteratedRow(declaration);
+          if (row) return row;
         }
         if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer) {
-          if (!(declaration.parent.flags & ts.NodeFlags.Const)) return result('unknown', ['mutable receiver alias']);
-          return expression(declaration.initializer);
+          if (declaration.parent.flags & ts.NodeFlags.Const) return expression(declaration.initializer);
+          if (!initializedLetAt(declaration, node)) return result('unknown', ['mutable receiver alias']);
+          const initial = expression(declaration.initializer);
+          return initial.complete && ['page', 'locator'].includes(initial.kind) ? initial :
+            result('unknown', ['mutable receiver alias']);
+        }
+        // `for (const row of await <Locator>.all())`: each row is a Locator.
+        if (declaration && ts.isVariableDeclaration(declaration) && !declaration.initializer && ts.isIdentifier(declaration.name) &&
+            ts.isVariableDeclarationList(declaration.parent) && ts.isForOfStatement(declaration.parent.parent) &&
+            declaration.parent.parent.initializer === declaration.parent && !declaration.parent.parent.awaitModifier) {
+          const iterated = unwrap(declaration.parent.parent.expression);
+          const call = ts.isAwaitExpression(iterated) && unwrap(iterated.expression);
+          const access = call && ts.isCallExpression(call) && !call.questionDotToken && !call.arguments.length && member(call.expression);
+          if (access?.name === 'all' && !call.expression.questionDotToken) {
+            const owner = expression(access.object);
+            if (!owner.complete) return owner;
+            if (owner.kind === 'locator') return result('locator');
+            if (owner.kind === 'locator-type') return result('locator-type');
+          }
         }
         if (declaration && ts.isBindingElement(declaration)) {
           const pattern = declaration.parent, parameter = pattern.parent;
@@ -770,6 +1018,18 @@ export function createReceivers(bytes, filename, { scope } = {}) {
               const proof = fixtureProof(root, fixture, node, symbol);
               return proof?.kind === fixture || proof && !proof.complete ? proof : result('unknown', ['built-in fixture override is not proven']);
             }
+          }
+          // A fixture definition, `T.extend({ name: async ({ page }, use) => ... })`:
+          // its fixtures come from the same extension chain a test reads,
+          // except that a definition of `page` itself reads the base below.
+          const definition = ts.isObjectBindingPattern(pattern) && ts.isParameter(parameter) && !parameter.initializer &&
+            !declaration.dotDotDotToken && !declaration.initializer &&
+            (declaration.propertyName ? ts.isIdentifier(declaration.propertyName) || ts.isStringLiteral(declaration.propertyName) : ts.isIdentifier(declaration.name)) &&
+            callback.parameters?.[0] === parameter && fixtureDefinition(callback);
+          if (definition) {
+            const fixture = (declaration.propertyName || declaration.name).text;
+            const proof = fixtureProof(definition.name === fixture ? definition.base : definition.call, fixture, node, symbol);
+            if (proof) return proof;
           }
         }
       }
@@ -860,6 +1120,8 @@ export function createReceivers(bytes, filename, { scope } = {}) {
         if (field) return field;
         const pom = pageObjectMember(node);
         if (pom) return pom;
+        const literal = literalMember(node);
+        if (literal) return literal;
       }
       // The object itself is neither a Page nor a Locator.
       if (ts.isCallExpression(node) && objectReturns(node)) return result('none');
@@ -910,17 +1172,22 @@ export function createReceivers(bytes, filename, { scope } = {}) {
             [...DATA_GLOBALS, ...DATA_NAMESPACES.keys(), ...DATA_CONSTRUCTORS, 'Array', 'Promise'].includes(item.text)) globalNames.add(item.text);
         if (ts.isBinaryExpression(item) && item.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
             item.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-          let target = unwrap(item.left);
-          while (member(target)) target = unwrap(member(target).object);
+          let target = unwrap(item.left), first = null;
+          while (member(target)) { first = member(target).name; target = unwrap(member(target).object); }
           if (ts.isIdentifier(target)) globalNames.add(target.text);
+          // `globalThis.String = ...` replaces the global it names.
+          if (ts.isIdentifier(target) && GLOBAL_HOSTS.has(target.text)) globalNames.add(first ?? '*');
         }
         const mutated = objectMutationTarget(item);
         if (mutated) { let target = unwrap(mutated); while (member(target)) target = unwrap(member(target).object);
-          if (ts.isIdentifier(target)) globalNames.add(target.text); }
+          if (ts.isIdentifier(target)) globalNames.add(target.text);
+          // Object.assign(globalThis, ...) / defineProperty(globalThis, ...) can replace any global.
+          if (ts.isIdentifier(target) && GLOBAL_HOSTS.has(target.text)) globalNames.add('*'); }
       });
     }
-    return !globalNames.has(node.text);
+    return !globalNames.has(node.text) && !globalNames.has('*');
   }
+  const GLOBAL_HOSTS = new Set(['globalThis', 'global', 'window', 'self']);
   // Every use of a data binding only reads it: a read-only method, a property
   // read, or an expect() argument. Passing, aliasing or mutating methods could
   // place a Locator inside it, so they reject the binding.
@@ -1101,6 +1368,25 @@ export function createReceivers(bytes, filename, { scope } = {}) {
       if ((ts.isPrefixUnaryExpression(item) || ts.isPostfixUnaryExpression(item)) && ts.isIdentifier(unwrap(item.operand))) {
         identifierSites.push({ unary: true, node: item, symbol: checker.getSymbolAtLocation(unwrap(item.operand)) });
       }
+      // `[x] = [...]`, `({ x } = {...})` and for-in/of heads write x with a
+      // value this table does not track: never a plain data write.
+      const pattern = ts.isBinaryExpression(item) && item.operatorToken.kind === ts.SyntaxKind.EqualsToken ? unwrap(item.left) :
+        (ts.isForOfStatement(item) || ts.isForInStatement(item)) && !ts.isVariableDeclarationList(item.initializer) ? unwrap(item.initializer) : null;
+      if (pattern && (ts.isArrayLiteralExpression(pattern) || ts.isObjectLiteralExpression(pattern) || ts.isForOfStatement(item) || ts.isForInStatement(item))) {
+        (function targets(node) {
+          node = unwrap(node);
+          if (ts.isIdentifier(node)) identifierSites.push({ unary: true, node: item, symbol: checker.getSymbolAtLocation(node) });
+          else if (ts.isArrayLiteralExpression(node)) node.elements.forEach(targets);
+          else if (ts.isSpreadElement(node) || ts.isSpreadAssignment(node)) targets(node.expression);
+          else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) targets(node.left);
+          else if (ts.isObjectLiteralExpression(node)) for (const entry of node.properties) {
+            if (ts.isShorthandPropertyAssignment(entry)) identifierSites.push({ unary: true, node: item,
+              symbol: checker.getShorthandAssignmentValueSymbol(entry) ?? checker.getSymbolAtLocation(entry.name) });
+            else if (ts.isPropertyAssignment(entry)) targets(entry.initializer);
+            else if (ts.isSpreadAssignment(entry)) targets(entry.expression);
+          }
+        })(pattern);
+      }
     });
     return identifierSites;
   }
@@ -1153,8 +1439,9 @@ export function createReceivers(bytes, filename, { scope } = {}) {
     if (!ts.isIdentifier(callee)) return null;
     const symbol = checker.getSymbolAtLocation(callee);
     const declaration = symbol?.declarations?.length === 1 ? symbol.declarations[0] : null;
+    // A const without initializer (a for-of binding) is not a function.
     const fn = declaration && ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const &&
-      declaration.initializer === unwrap(declaration.initializer) ? declaration.initializer : declaration;
+      declaration.initializer && declaration.initializer === unwrap(declaration.initializer) ? declaration.initializer : declaration;
     if (!fn || !(ts.isFunctionDeclaration(fn) || ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) || !fn.body ||
         fn.modifiers?.some(item => item.kind === ts.SyntaxKind.DeclareKeyword) || isWritten(source, checker, symbol)) return null;
     if (!ts.isBlock(fn.body)) return { fn, values: [fn.body] };
@@ -1266,6 +1553,8 @@ export function createReceivers(bytes, filename, { scope } = {}) {
         (ts.isPropertyAssignment(item) || ts.isShorthandPropertyAssignment(item)) &&
         (ts.isIdentifier(item.name) || ts.isStringLiteral(item.name)) && item.name.text !== fixture)) overridden = true;
     });
+    // ... and so can test.use() in a module imported for its side effects.
+    if (!overridden && typeof scope?.sideEffectUse === 'function' && scope.sideEffectUse(filename, fixture)) overridden = true;
     return !overridden;
   }
   // Reject escaped response/promise bindings: an unknown function could
@@ -1459,6 +1748,8 @@ export function createReceivers(bytes, filename, { scope } = {}) {
       if (access && pureGlobal(access.object, new Set(DATA_NAMESPACES.keys()))) {
         const methods = DATA_NAMESPACES.get(unwrap(access.object).text);
         if (methods && !methods.has(access.name)) return false;
+        // A JSON.parse reviver returns whatever it likes, a Locator included.
+        if (unwrap(access.object).text === 'JSON' && access.name === 'parse' && node.arguments.length > 1) return false;
         return unwrap(access.object).text !== 'Object' || access.name === 'keys' || node.arguments.every(dataValue);
       }
       if (access && DATA_METHODS.has(access.name) && dataValue(access.object)) return true;
@@ -1507,7 +1798,34 @@ export function createReceivers(bytes, filename, { scope } = {}) {
       results.set(key, { ...value, reasons: [...value.reasons] });
     return value;
   }
-  return { source, checker, diagnostics, expression: cachedExpression,
+  // The kind of Page/Locator whose boolean state a call reads: a direct
+  // `<x>.isVisible()`-style read, a helper whose every return is such a read
+  // on its arguments, or a page-object method of that shape. Null otherwise.
+  const STATE_READ_NAMES = new Set(['isVisible', 'isEnabled', 'isChecked', 'isDisabled', 'isEditable', 'isHidden']);
+  const STATE_KINDS = ['page', 'locator', 'page-type', 'locator-type'];
+  function stateRead(node) {
+    if (diagnostics.length || !scope) return null;
+    node = unwrap(node);
+    if (ts.isAwaitExpression(node)) node = unwrap(node.expression);
+    if (!ts.isCallExpression(node) || node.questionDotToken || node.arguments.some(ts.isSpreadElement)) return null;
+    const callee = unwrap(node.expression);
+    const proven = value => value?.complete && STATE_KINDS.includes(value.kind) ? value.kind : null;
+    if (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken) {
+      if (STATE_READ_NAMES.has(callee.name.text)) return proven(cachedExpression(callee.expression));
+      if (typeof scope.memberStateRead !== 'function') return null;
+      const owner = instanceOf(callee.expression);
+      if (!owner || owner === 'unproven') return null;
+      const summary = scope.memberStateRead(owner.info, callee.name.text);
+      return summary ? proven(chainsKind(owner, summary.chains)) : null;
+    }
+    if (!ts.isIdentifier(callee) || typeof scope.calledStateRead !== 'function') return null;
+    const summary = scope.calledStateRead(filename, node);
+    if (!summary) return null;
+    const args = node.arguments;
+    return proven(chainsKind({ argument: index => index < args.length ? expression(args[index]) :
+      result('unknown', ['helper argument is not proven']) }, summary.chains));
+  }
+  return { source, checker, diagnostics, expression: cachedExpression, stateRead,
     // Plain-data proof and closed same-file helper call sites, for detectors
     // that narrow a candidate only on positive proof.
     data: node => !diagnostics.length && Boolean(scope) && dataValue(node),

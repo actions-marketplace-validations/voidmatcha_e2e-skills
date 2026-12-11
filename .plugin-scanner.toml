@@ -1,8 +1,8 @@
 # Exact reviewed false positives in current skills, helpers and test fixtures.
-# The pinned HOL scanner (plugin-scanner==2.0.864) flags credential-pattern
-# definitions, synthetic credentials and fixed-string test execution. Its Cisco
-# integration also flags documented browser/network capabilities and ordinary
-# skill frontmatter; the workflow separately disables that unreliable category.
+# The pinned HOL scanner (plugin-scanner==3.61.0 via action v1.2.821) flags
+# credential-pattern definitions, synthetic credentials and fixed-string test
+# execution. Its Cisco skill scan (cisco-ai-skill-scanner==2.0.12) now reports
+# repository-relative paths, so exact ignore_paths suppress its findings too.
 # Descriptor-verified module loads and length-framed stdin/RegExp.exec are
 # reviewed dynamic-execution/exfiltration false positives in the shipped helpers.
 # Historical benchmark files live in the pinned HF snapshot and have no ignores
@@ -14,8 +14,14 @@ ignore_paths = [
   "scripts/ci/test-local-eslint-node.py",
   "scripts/evals/node-scanner-spike/local-eslint/run.mjs",
   "packages/scanner/test/credentials.test.mjs",
+  # Synthetic do-not-print-secret marker verifies doctor never emits private config values.
+  "packages/scanner/test/setup-doctor.test.mjs",
   # eval is source text parsed as a fixture, never executed by this test.
   "packages/scanner/test/config-context.test.mjs",
+  # eval appears only in source-string fixtures passed to the static receiver
+  # classifier or --scan CLI; neither harness executes the fixture programs.
+  "packages/scanner/test/receivers-stable-let.test.mjs",
+  "packages/scanner/test/receivers-hook-init.test.mjs",
   # Context.eval( is part of a literal Cypress stack-frame string in fixture data, never executed.
   "packages/scanner/test/probe-error-linkage.test.mjs",
   # Fixed test programs use argv arrays; the oracle shell policy is hash-pinned.
@@ -27,6 +33,9 @@ ignore_paths = [
   "packages/scanner/test/cli.test.mjs",
   "packages/scanner/test/legacy-oracle.test.mjs",
   "scripts/ci/test-codex-smoke-contract.py",
+  # Compiles the repository-owned RECORDER_SOURCE literal into a function object;
+  # the syntax smoke never executes recorder code or reviewed-project input.
+  "scripts/ci/test-cypress-flip.py",
   "scripts/ci/test-eval-isolation.py",
   "scripts/ci/test-eval-schema.py",
   "scripts/ci/test-generator-faultkill-runner.py",
@@ -57,4 +66,13 @@ ignore_paths = [
   # Lifecycle tests spawn process.execPath with argv arrays and JSON-serialized
   # temporary paths, never a shell string or untrusted project input.
   "packages/scanner/test/probe-lifecycle.test.mjs",
+  # Cisco COMMAND_INJECTION_JS_CHILD_PROCESS matches any spawnSync( call; this one
+  # reruns the bundled scanner as process.execPath with an argv array, no shell.
+  "skills/e2e-reviewer/scripts/scanner/src/check-report.mjs",
 ]
+
+[rules.severity_overrides]
+# Cisco DATA_EXFIL_JS_FS_ACCESS flags every fs read/write. Reading the user's test
+# files and writing local reports is what the reviewer scanner and probe runner do;
+# no flagged file sends data off the machine. Kept visible at medium, not dropped.
+DATA_EXFIL_JS_FS_ACCESS = "medium"

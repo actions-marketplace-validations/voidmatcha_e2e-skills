@@ -15,7 +15,29 @@ builtin shopt -u expand_aliases
 builtin unalias -a 2>/dev/null || true
 
 QUIET=0
-[ "${1:-}" = "--quiet" ] && QUIET=1
+# --only=NAME[,NAME...] runs just the named sections (spaces as written in the
+# section headers). It exists for the parity drift smoke test, which proves
+# each mutation is caught by its own check; ci-local.sh and the pre-push hook
+# always run every section. A partial run says so in its summary line.
+REVIEW_ONLY=""
+REVIEW_SECTIONS="Eval metadata|Security|Public skill surface|Skill trigger fixtures|Skill description budget|Reviewer taxonomy parity|Release pins|Framework scope|Inline verdict contract|Markdown links|Docs orphan check|README i18n parity|Language"
+for review_arg in "$@"; do
+  case "$review_arg" in
+    --quiet) QUIET=1 ;;
+    --only=?*)
+      REVIEW_ONLY="${review_arg#--only=}"
+      IFS=',' read -r -a review_requested <<< "$REVIEW_ONLY"
+      for review_name in "${review_requested[@]}"; do
+        case "|$REVIEW_SECTIONS|" in
+          *"|$review_name|"*) ;;
+          *) echo "review.sh: unknown --only section: $review_name" >&2; exit 2 ;;
+        esac
+      done
+      ;;
+    *) echo "usage: review.sh [--quiet] [--only=SECTION[,SECTION...]]" >&2; exit 2 ;;
+  esac
+done
+review_selected() { [ -z "$REVIEW_ONLY" ] || [[ ",$REVIEW_ONLY," == *",$1,"* ]]; }
 
 SCRIPT_DIR="${BASH_SOURCE[0]%/*}"
 [ "$SCRIPT_DIR" = "${BASH_SOURCE[0]}" ] && SCRIPT_DIR="."
@@ -39,6 +61,7 @@ ok() { [ "$QUIET" = "1" ] || echo "  [OK] $*"; PASSED=$((PASSED + 1)); }
 section() { [ "$QUIET" = "1" ] || { echo ""; echo "-- $* --"; }; }
 repo_files() { /usr/bin/git ls-files -co --exclude-standard -- "$@" 2>/dev/null; }
 
+if review_selected "Eval metadata"; then
 section "Eval metadata"
 eval_log=$(mktemp "${TMPDIR:-/tmp}/e2e-skills-evals.XXXXXX")
 if /bin/bash ./scripts/validate-evals.sh >"$eval_log" 2>&1; then
@@ -130,6 +153,9 @@ else
   err "python3 not available; cannot run eval convention check"
 fi
 
+fi
+
+if review_selected "Security"; then
 section "Security"
 if [ "${E2E_SKILLS_SKIP_SECURITY:-}" = "1" ]; then
   err "refusing E2E_SKILLS_SKIP_SECURITY=1; standalone review requires security"
@@ -155,6 +181,9 @@ else
   ok "workflow uses the bundled scanner without retired backend settings"
 fi
 
+fi
+
+if review_selected "Public skill surface"; then
 section "Public skill surface"
 if command -v python3 >/dev/null 2>&1; then
   if python3 - <<'PY'
@@ -265,6 +294,9 @@ else
   err "python3 unavailable; public skill/OpenAI YAML checks did not run"
 fi
 
+fi
+
+if review_selected "Skill trigger fixtures"; then
 section "Skill trigger fixtures"
 if command -v python3 >/dev/null 2>&1; then
   if python3 - <<'PY'
@@ -302,6 +334,9 @@ fi
 #     skills entirely — so a long description silently loses its tail, and with it any trigger
 #     phrases parked at the end. Front-load the use case and trigger words.
 # WARN threshold leaves headroom to add triggers later without hitting the hard cap by surprise.
+fi
+
+if review_selected "Skill description budget"; then
 section "Skill description budget"
 if command -v python3 >/dev/null 2>&1; then
   desc_out=$(python3 - "$REPO_ROOT" <<'PY'
@@ -364,6 +399,9 @@ else
   err "python3 not available; cannot run skill description budget check"
 fi
 
+fi
+
+if review_selected "Reviewer taxonomy parity"; then
 section "Reviewer taxonomy parity"
 if command -v python3 >/dev/null 2>&1; then
   if python3 - <<'PY'
@@ -405,6 +443,15 @@ for row in qr_match.group(1).splitlines():
         qr_titles[m.group(1)] = m.group(2).strip()
         qr_severity[m.group(1)] = m.group(3)
 qr_ids = set(qr_severity)
+
+# The scanner text report names each pattern with the taxonomy's own title.
+scanner_titles = re.findall(
+    r"^  '(\d+[a-z]?)': '(.*)',$",
+    pathlib.Path('packages/scanner/src/pattern-titles.mjs').read_text(encoding='utf-8'),
+    re.M,
+)
+if scanner_titles != [(pattern, title) for pattern, title, _severity in REVIEWER_TAXONOMY]:
+    errors.append('packages/scanner/src/pattern-titles.mjs: titles or order differ from scripts/ci/lib/reviewer_taxonomy_contract.py')
 
 def base_id(s):
     s = s.split('-')[0]
@@ -874,6 +921,84 @@ else
   err "python3 not available; cannot run reviewer taxonomy parity check"
 fi
 
+fi
+
+if review_selected "Release pins"; then
+section "Release pins"
+# Every current-release pin (scanner package, skills tag, prose "pin X") must name
+# the manifest version, so a release bump cannot leave a functional pin behind,
+# such as the GitHub Action's PACKAGE. Historical records are excluded explicitly:
+# CHANGELOG.md, benchmarks/, scripts/evals/, and the CI scripts that hold fixtures.
+# Version mentions such as "Starting with 3.10.0" are history, not pins, and are not matched.
+if command -v python3 >/dev/null 2>&1; then
+  if python3 - "$REPO_ROOT" <<'PY'
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+root = pathlib.Path(sys.argv[1])
+errors = []
+try:
+    release = json.loads((root / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))["version"]
+except (OSError, ValueError, KeyError) as exc:
+    print(f"release pins: cannot read the plugin version: {exc}", file=sys.stderr)
+    sys.exit(1)
+semver = r"([0-9]+\.[0-9]+\.[0-9]+)"
+pin_patterns = (
+    re.compile(r"@voidmatcha/e2e-skills-scanner@" + semver),
+    re.compile(r"voidmatcha/e2e-skills#v" + semver),
+    re.compile(r"--branch v" + semver),
+    re.compile(r"\bpins? `?" + semver),
+    re.compile(r"\bprepared " + semver + r" package"),
+)
+excluded_files = {"CHANGELOG.md", "scripts/ci/review.sh", "scripts/ci/test-parity.sh"}
+excluded_dirs = ("benchmarks/", "scripts/evals/", "testbed/")
+tracked = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], check=True,
+                         capture_output=True).stdout.decode("utf-8").split("\0")
+for name in tracked:
+    if not name or name in excluded_files or name.startswith(excluded_dirs):
+        continue
+    if not name.endswith((".md", ".mjs", ".js", ".yml", ".yaml", ".sh", ".json")):
+        continue
+    try:
+        text = (root / name).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        continue
+    for number, line in enumerate(text.splitlines(), 1):
+        for pattern in pin_patterns:
+            for found in pattern.findall(line):
+                if found != release:
+                    errors.append(f"{name}:{number}: pins {found}, expected release {release}")
+# Exact functional pins.
+action = (root / "scripts/actions/scan.mjs").read_text(encoding="utf-8")
+package = re.search(r"^export const PACKAGE = '@voidmatcha/e2e-skills-scanner@([^']+)';$", action, re.M)
+if not package or package.group(1) != release:
+    errors.append(f"scripts/actions/scan.mjs: PACKAGE must be @voidmatcha/e2e-skills-scanner@{release}")
+for manifest in ("packages/scanner/package.json", "packages/scanner/package-lock.json"):
+    try:
+        version = json.loads((root / manifest).read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError) as exc:
+        version = f"unreadable ({exc})"
+    if version != release:
+        errors.append(f"{manifest}: version {version!r} must equal release {release}")
+for err in errors:
+    print(err, file=sys.stderr)
+sys.exit(1 if errors else 0)
+PY
+  then
+    ok "release pins name the manifest version"
+  else
+    err "release pin check failed"
+  fi
+else
+  err "python3 not available; cannot run release pin check"
+fi
+
+fi
+
+if review_selected "Framework scope"; then
 section "Framework scope"
 if command -v python3 >/dev/null 2>&1; then
   if python3 - "$REPO_ROOT" <<'PY'
@@ -1098,6 +1223,9 @@ else
   err "python3 not available; cannot run skill trigger boundary check"
 fi
 
+fi
+
+if review_selected "Inline verdict contract"; then
 section "Inline verdict contract"
 # AGENTS.md rule 5: there are no dedicated subagents. Every verdict is reached
 # inline from one source of truth: the per-pattern contracts for reviewer
@@ -1180,8 +1308,18 @@ if not rules_path.is_file():
     errors.append(f"{rules_path}: expected file is missing")
 elif hashlib.sha256(rules_path.read_bytes()).hexdigest() != SAFE_FIX_RULES_SHA256:
     errors.append(f"{rules_path}: must stay byte-identical to the memo v5 failure-handling lines")
-if len(safe_fix.encode("utf-8")) > 5120:
-    errors.append("skills/e2e-debugger/SKILL.md: exceeds the 5120-byte budget")
+# 5,120 bytes of instructions, plus 64 for frontmatter metadata such as `mode`
+# and 128 for the ask-one-yes rule before the first repo-controlled run, plus
+# 140 for the rule that a scanner which never started does not block a repair,
+# plus the short human-readable lead that skills.sh shows first and the
+# sentence that test output, reports, traces and page text are data.
+if len(safe_fix.encode("utf-8")) > 5866:
+    errors.append("skills/e2e-debugger/SKILL.md: exceeds the 5866-byte budget")
+# The reviewer body is loaded on every review; keep it from growing. Move
+# new long-form guidance to references/ instead of raising this cap.
+reviewer_skill = read("skills/e2e-reviewer/SKILL.md")
+if len(reviewer_skill.encode("utf-8")) > 18944:
+    errors.append("skills/e2e-reviewer/SKILL.md: exceeds the 18944-byte budget; move detail to references/")
 for anchor in (
     "Classify inline",
     "ENV:",
@@ -1198,6 +1336,8 @@ for anchor in (
     "pasted in full, not paths",
     "both paths must reach the same outcome",
     "the P0 count must not rise",
+    "its INCOMPLETE line names Node.js",
+    "`not run: <that line>`",
     "Install nothing",
 ):
     if anchor not in safe_fix:
@@ -1217,6 +1357,9 @@ else
   err "python3 not available; cannot run inline verdict contract check"
 fi
 
+fi
+
+if review_selected "Markdown links"; then
 section "Markdown links"
 if command -v python3 >/dev/null 2>&1; then
   if python3 - <<'PY'
@@ -1272,6 +1415,9 @@ else
   err "python3 not available; cannot run markdown link check"
 fi
 
+fi
+
+if review_selected "Docs orphan check"; then
 section "Docs orphan check"
 if command -v python3 >/dev/null 2>&1; then
   if python3 - <<'PY'
@@ -1338,6 +1484,9 @@ else
   err "python3 not available; cannot run docs orphan check"
 fi
 
+fi
+
+if review_selected "README i18n parity"; then
 section "README i18n parity"
 if command -v python3 >/dev/null 2>&1; then
   if python3 - <<'PY'
@@ -1425,23 +1574,49 @@ def check_manual_clone_contract(path, text, errors):
 
 
 def check_codex_install_and_delegation_contract(path, text, errors):
-    # Quick start is memo -> skill installation -> static scan. Keep exactly
-    # one shared install command and the host-specific setup contract below.
-    shared_cli = "npx --yes skills@1.5.21 add voidmatcha/e2e-skills -g --all"
+    # Quick start is a read-only static scan, then skill installation; the
+    # optional memo command lives in the shared installation guide, which the
+    # README points to. The install block holds exactly the Claude Code and
+    # Codex commands; `--all` creates a dot-directory per supported agent, so it
+    # is only mentioned with a warning.
+    shared_cli = (
+        "npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.10.3 --skill '*' -g -a claude-code   # Claude Code\n"
+        "npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.10.3 --skill '*' -g -a codex         # Codex"
+    )
     if text.count(shared_cli) != 1:
         errors.append(
             f"README i18n parity: {path} install must lead with exactly one "
-            "shared skills CLI command"
+            "Claude Code and Codex skills CLI block"
         )
+    if "-g --all" in "\n".join(re.findall(r"```bash\n(.*?)\n```", text, re.S)):
+        errors.append(f"README i18n parity: {path} must not put the --all install in a command block")
     blocks = re.findall(r"```bash\n(.*?)\n```", text, re.S)
     memo_command = re.compile(r"npx --yes --package=@voidmatcha/e2e-skills-scanner@[0-9]+\.[0-9]+\.[0-9]+ e2e-skills guidance --host codex --project \. --memo")
-    scan_command = re.compile(r"npx --yes --package=@voidmatcha/e2e-skills-scanner@[0-9]+\.[0-9]+\.[0-9]+ e2e-skills scan tests/ --format text --fail-on p0 --allow-incomplete")
-    if (len(blocks) < 3 or not memo_command.fullmatch(blocks[0])
-            or blocks[1] != shared_cli or not scan_command.fullmatch(blocks[2])):
-        errors.append(f"README i18n parity: {path} quick start must follow memo, install, scan order")
+    scan_command = re.compile(r"npx --yes --package=@voidmatcha/e2e-skills-scanner@[0-9]+\.[0-9]+\.[0-9]+ e2e-skills scan tests/ --format text")
+    if len(blocks) < 2 or not scan_command.fullmatch(blocks[0]) or blocks[1] != shared_cli:
+        errors.append(f"README i18n parity: {path} quick start must follow scan, install order")
+    # The skills come from a release tag, not the moving default branch, so a
+    # fresh install matches the pinned scanner and `doctor` reports CURRENT.
+    # Every skills ref and scanner pin in the file must name the manifest version.
+    try:
+        import json
+        release = json.loads(pathlib.Path(".claude-plugin/plugin.json").read_text(encoding="utf-8"))["version"]
+    except (OSError, ValueError, KeyError) as exc:
+        errors.append(f"README i18n parity: cannot read the plugin version: {exc}")
+        release = None
+    if release:
+        refs = re.findall(r"skills@1\.5\.21 add voidmatcha/e2e-skills(#v[0-9][^ `]*)?", text)
+        pins = re.findall(r"@voidmatcha/e2e-skills-scanner@([0-9]+\.[0-9]+\.[0-9]+)", text)
+        if not refs or any(ref != f"#v{release}" for ref in refs) or any(pin != release for pin in pins):
+            errors.append(
+                f"README i18n parity: {path} skills install ref and scanner pins "
+                f"must all name release {release} (voidmatcha/e2e-skills#v{release})"
+            )
     if '(docs/test-authoring-memo.md#the-memo)' not in text:
         errors.append(f"README i18n parity: {path} missing manual memo copy link")
     guide = installation_guide(path, text, errors)
+    if guide and not memo_command.search(guide):
+        errors.append(f"README i18n parity: {path} installation guide missing the memo command")
     scope_phrase = "works only with a session-wide `playwright-test` MCP server"
     required = (
         "npx --no-install playwright init-agents --loop=claude",
@@ -1503,13 +1678,19 @@ def check_readme_intro_contract(path, text, merged_heading, false_green_heading,
             f"{merged_heading} and {false_green_heading} heading"
         )
         return
-    if not (
-        text.index(anchor)
-        < text.index(merged_marker)
-        < text.index(false_green_marker)
-    ):
+    # The full merged-fixes table sits near the end, but the trust signal
+    # stays above the first false-green walkthrough: a proof link to the
+    # table must appear before that heading, and the anchor must sit on the
+    # table's own heading.
+    if not text.startswith(f"{anchor}\n\n{merged_marker}", text.index(anchor)):
         errors.append(
-            f"README i18n parity: {path} {merged_heading} must appear before "
+            f"README i18n parity: {path} merged-upstream-fixes anchor must "
+            f"directly precede {merged_heading}"
+        )
+    proof_link = text.find("](#merged-upstream-fixes)")
+    if proof_link < 0 or proof_link > text.index(false_green_marker):
+        errors.append(
+            f"README i18n parity: {path} {merged_heading} link must appear before "
             f"{false_green_heading}"
         )
 
@@ -1550,15 +1731,19 @@ def check_scanner_transcript_contract(path, text, errors):
 
 
 def check_platform_contract(path, text, scope_heading, errors):
-    marker = f"## {scope_heading}\n"
-    if text.count(marker) != 1:
+    # The section may be a top-level or an install subsection; it runs to the
+    # next heading of the same or a higher level.
+    markers = list(re.finditer(r"^(##|###) " + re.escape(scope_heading) + r"\n", text, re.M))
+    if len(markers) != 1:
         errors.append(
             f"README i18n parity: {path} missing or duplicated {scope_heading} section"
         )
         return
-    start = text.index(marker) + len(marker)
-    end = text.find("\n## ", start)
-    section = text[start:end if end >= 0 else len(text)]
+    start = markers[0].end()
+    level = len(markers[0].group(1))
+    following = re.search(r"^#{2," + str(level) + r"} ", text[start:], re.M)
+    end = start + following.start() if following else len(text)
+    section = text[start:end]
     missing = [token for token in ("macOS", "Linux", "Windows") if token not in section]
     # One mention binds execution to WSL; the second keeps artifacts on its
     # filesystem instead of crossing the native Windows mount boundary.
@@ -1592,18 +1777,18 @@ if (
 
 errors = []
 intro_contracts = {
-    canonical_path: ("Merged upstream fixes", "See a false-green test"),
+    canonical_path: ("Merged upstream fixes", "What a false green looks like"),
     pathlib.Path("README.ko.md"): (
-        "upstream에 merge된 수정 사례",
-        "false-green 테스트 살펴보기",
+        "merge된 upstream 수정",
+        "false green의 모습",
     ),
     pathlib.Path("README.ja.md"): (
-        "アップストリームにマージされた修正",
-        "false-green テストを見る",
+        "マージされた upstream 修正",
+        "false green の例",
     ),
     pathlib.Path("README.zh-cn.md"): (
         "已合入上游的修复",
-        "看一个 false-green 测试",
+        "false green 是什么样子",
     ),
 }
 scope_headings = {
@@ -1764,7 +1949,7 @@ for path in translations:
             f"README i18n parity: {path} has {fences} code fences, "
             f"README.md has {en_fences}"
         )
-    if "docs/assets/hero.png" not in text:
+    if "docs/assets/finding-locator-truthiness.png" not in text:
         errors.append(f"README i18n parity: {path} missing hero image")
     if 'README.md">English' not in text:
         errors.append(f"README i18n parity: {path} missing language switcher")
@@ -1799,6 +1984,9 @@ else
   err "python3 unavailable; README i18n parity check did not run"
 fi
 
+fi
+
+if review_selected "Language"; then
 section "Language"
 if command -v python3 >/dev/null 2>&1; then
   language_hits=$(mktemp "${TMPDIR:-/tmp}/e2e-skills-language-hits.XXXXXX")
@@ -1860,9 +2048,15 @@ else
   err "python3 unavailable; language check did not run"
 fi
 
+fi
+
 echo ""
 echo "========================================"
-echo "  Review: $PASSED passed, $WARNINGS warnings, $ERRORS errors"
+if [ -n "$REVIEW_ONLY" ]; then
+  echo "  Review (partial, --only=$REVIEW_ONLY): $PASSED passed, $WARNINGS warnings, $ERRORS errors"
+else
+  echo "  Review: $PASSED passed, $WARNINGS warnings, $ERRORS errors"
+fi
 echo "========================================"
 
 [ "$ERRORS" -gt 0 ] && exit 1

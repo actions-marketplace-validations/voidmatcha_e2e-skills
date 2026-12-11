@@ -124,6 +124,28 @@ claim_case() {
   [ $(( (CASE_INDEX - 1) % PARITY_SHARD_COUNT )) -eq "$PARITY_SHARD_INDEX" ]
 }
 
+# Each review mutation names the review.sh section that owns its check, so
+# the case runs only that section (review.sh --only). A wrong mapping cannot
+# pass silently: the expected message is then missing and the case fails.
+# Unmapped names fall back to the full review.
+review_sections_for_case() {
+  case "$1" in
+    "Check 7"*) printf '%s' "Docs orphan check" ;;
+    "Check "*|"Removed skills"*) printf '%s' "Reviewer taxonomy parity" ;;
+    "README "*) printf '%s' "README i18n parity" ;;
+    "Language guard"*) printf '%s' "Language" ;;
+    "Framework scope"*) printf '%s' "Framework scope" ;;
+    "Trigger fixtures"*) printf '%s' "Skill trigger fixtures" ;;
+    "Inline verdict"*|"e2e-debugger"*) printf '%s' "Inline verdict contract" ;;
+    "Release pins"*) printf '%s' "Release pins" ;;
+    "Frontmatter YAML guard"*|"SKILL.md "*|"Codex plugin guard"*|"OpenAI YAML"*)
+      printf '%s' "Public skill surface" ;;
+    *) printf '' ;;
+  esac
+}
+TARGETED_REVIEWS=0
+FULL_REVIEWS=0
+
 run_review_without_duplicate_security() {
   # ci-local runs the real security gate before entering this disposable-copy
   # mutation suite, and assert_security_fails below executes it again for every
@@ -133,9 +155,17 @@ run_review_without_duplicate_security() {
   # same unchanged gate for every case without creating a skip path in either
   # canonical script.
   local output_name="$1"
+  local sections="${2:-}"
   local security="scripts/ci/pre-push-security.sh"
   local review_output=""
+  local review_args=(--quiet)
   [ "$output_name" = "output" ] || return 2
+  if [ -n "$sections" ]; then
+    review_args+=("--only=$sections")
+    TARGETED_REVIEWS=$((TARGETED_REVIEWS + 1))
+  else
+    FULL_REVIEWS=$((FULL_REVIEWS + 1))
+  fi
   PARITY_SECURITY_BACKUP="${security}.parity-real"
   [ ! -e "$PARITY_SECURITY_BACKUP" ] || {
     echo "test-parity: stale security backup in disposable copy" >&2
@@ -154,7 +184,7 @@ run_review_without_duplicate_security() {
   }
 
   local status=0
-  review_output=$(/bin/bash scripts/ci/review.sh --quiet 2>&1) || status=$?
+  review_output=$(/bin/bash scripts/ci/review.sh "${review_args[@]}" 2>&1) || status=$?
   /bin/rm -f -- "$security"
   /bin/mv -- "$PARITY_SECURITY_BACKUP" "$security" || return 2
   PARITY_SECURITY_BACKUP=""
@@ -168,7 +198,7 @@ assert_fails() {
   local output=""
   local status=0
   claim_case || return 0
-  run_review_without_duplicate_security output || status=$?
+  run_review_without_duplicate_security output "$(review_sections_for_case "$name")" || status=$?
   if [ "$status" -eq 0 ]; then
     echo "  [FAIL] $name — review.sh exited 0 on the mutation (a warning is not a gate failure)" >&2
     echo "$output" | sed 's/^/         /' >&2
@@ -319,20 +349,20 @@ restore "$file"
 # table. Reviewer-informed maintenance is deliberately tracked separately.
 file="docs/roadmap.md"
 backup "$file"
-mutate "$file" "**Merged:** 15 upstream PRs" "**Merged:** 16 upstream PRs"
+mutate "$file" "**Merged:** 16 upstream PRs" "**Merged:** 17 upstream PRs"
 assert_fails \
   "Check 1e — roadmap merged summary matches table rows" \
-  "Merged summary count 16 does not match 15 table rows"
+  "Merged summary count 17 does not match 16 table rows"
 restore "$file"
 
 # Case 2g: an open maintenance cleanup must not inflate the false-green
 # campaign's In-review count.
 file="docs/roadmap.md"
 backup "$file"
-mutate "$file" "**In review:** 6 active/open upstream PRs" "**In review:** 7 active/open upstream PRs"
+mutate "$file" "**In review:** 5 active/open upstream PRs" "**In review:** 6 active/open upstream PRs"
 assert_fails \
   "Check 1e — roadmap maintenance stays outside in-review count" \
-  "In review summary count 7 does not match 6 table rows"
+  "In review summary count 6 does not match 5 table rows"
 restore "$file"
 
 # Case 2h: the canonical README merged-fixes table must name the same merged PRs as
@@ -348,13 +378,26 @@ assert_fails \
   "README.md: merged PR URL set differs from docs/roadmap.md"
 restore "$file"
 
+# Case 2h2: the section splits the PRs into a visible top-5 table and a
+# collapsed table; a PR in the collapsed table is still part of the checked set.
+file="README.md"
+backup "$file"
+mutate \
+  "$file" \
+  "https://github.com/QwikDev/qwik/pull/8777" \
+  "https://github.com/QwikDev/qwik/pull/8778"
+assert_fails \
+  "Check 1e: README collapsed merged-fixes rows match roadmap" \
+  "README.md: merged PR URL set differs from docs/roadmap.md"
+restore "$file"
+
 # Case 2i: the badge is a public count claim and must follow the roadmap table.
 file="README.md"
 backup "$file"
-mutate "$file" "merged_PRs-15-" "merged_PRs-16-"
+mutate "$file" "merged_PRs-16-" "merged_PRs-17-"
 assert_fails \
   "Check 1e — README merged badge matches roadmap" \
-  "README.md merged badge 16 does not match roadmap 15"
+  "README.md merged badge 17 does not match roadmap 16"
 restore "$file"
 
 # Case 2j: the benchmark status repeats the merged-fix count and must not drift.
@@ -362,11 +405,11 @@ file="benchmarks/STATUS.md"
 backup "$file"
 mutate \
   "$file" \
-  "Findings have contributed to **15 merged upstream PRs**" \
-  "Findings have contributed to **16 merged upstream PRs**"
+  "Findings have contributed to **16 merged upstream PRs**" \
+  "Findings have contributed to **17 merged upstream PRs**"
 assert_fails \
   "Check 1e — benchmark status merged count matches roadmap" \
-  "benchmarks/STATUS.md merged count 16 does not match roadmap 15"
+  "benchmarks/STATUS.md merged count 17 does not match roadmap 16"
 restore "$file"
 
 # Case 2k: even a coordinated 6 -> 7 count change cannot classify the ToolJet
@@ -390,8 +433,8 @@ end = next(
 lines.insert(end - 1, row)
 text = "\n".join(lines) + "\n"
 text = text.replace(
+    "**In review:** 5 active/open upstream PRs",
     "**In review:** 6 active/open upstream PRs",
-    "**In review:** 7 active/open upstream PRs",
     1,
 )
 path.write_text(text, encoding="utf-8")
@@ -446,17 +489,17 @@ restore "$file"
 # bound to the roadmap just like the canonical README badge.
 file="README.ko.md"
 backup "$file"
-mutate "$file" "merged_PRs-15-" "merged_PRs-16-"
+mutate "$file" "merged_PRs-16-" "merged_PRs-17-"
 assert_fails \
   "Check 1e — localized merged badge matches roadmap" \
-  "README.ko.md merged badge 16 does not match roadmap 15"
+  "README.ko.md merged badge 17 does not match roadmap 16"
 restore "$file"
 
 # Case 2n: translated visible prose must not drift while its badge stays
 # correct. The localized merged-fix claim is part of the public count surface.
 file="README.ko.md"
 backup "$file"
-mutate "$file" "PR **15건이" "PR **16건이"
+mutate "$file" "PR **16건이" "PR **17건이"
 assert_fails \
   "Check 1e — localized merged prose matches roadmap" \
   "README.ko.md merged prose counts"
@@ -468,8 +511,8 @@ file="docs/roadmap.md"
 backup "$file"
 mutate \
   "$file" \
-  "- **Merged:** 15 upstream PRs accepted in real projects." \
-  $'- **Merged:** 15 upstream PRs accepted in real projects.\n- **Merged:** 16 upstream PRs accepted in real projects.'
+  "- **Merged:** 16 upstream PRs accepted in real projects." \
+  $'- **Merged:** 16 upstream PRs accepted in real projects.\n- **Merged:** 17 upstream PRs accepted in real projects.'
 assert_fails \
   "Check 1e — roadmap summary must be unique" \
   "expected exactly one Merged summary count, found 2"
@@ -884,7 +927,7 @@ unset LANGUAGE_BAD_FILE
 # Case 15: README i18n structural parity — a translation losing a section must fail.
 file="README.ko.md"
 backup "$file"
-mutate "$file" "## 설치" "###설치-변조"
+mutate "$file" "## skill 설치" "###skill-설치-변조"
 assert_fails "README i18n parity — section drift in README.ko.md" "README i18n parity: README.ko.md has"
 restore "$file"
 
@@ -961,64 +1004,32 @@ assert_fails \
   "README i18n parity: README.ko.md title must be exactly '<h1 align=\"center\">E2E Skills</h1>'"
 restore "$file"
 
-# Case 15b: verified merged fixes are a top-level trust signal and must remain
-# before the first reviewer-specific false-green walkthrough in every language.
+# Case 15b: verified merged fixes are a top-level trust signal. The full
+# table sits near the end, but a proof link to it must remain above the first
+# false-green walkthrough in every language.
 file="README.md"
 backup "$file"
-python3 - "$file" <<'PY_MOVE_MERGED_FIXES'
-import pathlib
-import re
-import sys
-
-path = pathlib.Path(sys.argv[1])
-text = path.read_text(encoding="utf-8")
-match = re.search(
-    r'^<a id="merged-upstream-fixes"></a>\n\n'
-    r'## Merged upstream fixes\n.*?(?=^## )',
-    text,
-    re.M | re.S,
-)
-if match is None:
-    raise SystemExit("merged-fixes section not found")
-block = match.group(0)
-text = text[:match.start()] + text[match.end():]
-marker = "## E2E review catalog\n"
-if marker not in text:
-    raise SystemExit("review catalog marker not found")
-path.write_text(text.replace(marker, block + marker, 1), encoding="utf-8")
-PY_MOVE_MERGED_FIXES
+mutate "$file" " ([all 16](#merged-upstream-fixes))" ""
 assert_fails \
-  "README i18n parity — merged fixes stay above first reviewer example" \
-  "README i18n parity: README.md Merged upstream fixes must appear before See a false-green test"
+  "README i18n parity — merged-fixes proof link stays above first example" \
+  "README i18n parity: README.md Merged upstream fixes link must appear before What a false green looks like"
 restore "$file"
 
 file="README.ko.md"
 backup "$file"
-python3 - "$file" <<'PY_MOVE_MERGED_FIXES_KO'
-import pathlib
-import re
-import sys
-
-path = pathlib.Path(sys.argv[1])
-text = path.read_text(encoding="utf-8")
-match = re.search(
-    r'^<a id="merged-upstream-fixes"></a>\n\n'
-    r'## upstream에 merge된 수정 사례\n.*?(?=^## )',
-    text,
-    re.M | re.S,
-)
-if match is None:
-    raise SystemExit("localized merged-fixes section not found")
-block = match.group(0)
-text = text[:match.start()] + text[match.end():]
-marker = "## E2E 리뷰 목록\n"
-if marker not in text:
-    raise SystemExit("localized review catalog marker not found")
-path.write_text(text.replace(marker, block + marker, 1), encoding="utf-8")
-PY_MOVE_MERGED_FIXES_KO
+mutate "$file" " ([16개 전체](#merged-upstream-fixes))" ""
 assert_fails \
-  "README i18n parity — localized merged fixes stay above first reviewer example" \
-  "README i18n parity: README.ko.md upstream에 merge된 수정 사례 must appear before false-green 테스트 살펴보기"
+  "README i18n parity — localized merged-fixes proof link stays above first example" \
+  "README i18n parity: README.ko.md merge된 upstream 수정 link must appear before false green의 모습"
+restore "$file"
+
+# The anchor must stay on the merged-fixes heading itself.
+file="README.md"
+backup "$file"
+mutate "$file" $'<a id="merged-upstream-fixes"></a>\n\n## Merged upstream fixes' $'<a id="merged-upstream-fixes"></a>\n\nMoved.\n\n## Merged upstream fixes'
+assert_fails \
+  "README i18n parity — merged-fixes anchor stays on its heading" \
+  "README.md merged-upstream-fixes anchor must directly precede Merged upstream fixes"
 restore "$file"
 
 # Case 16: inline verdict contract IV1 — re-adding a removed dedicated subagent
@@ -1048,11 +1059,12 @@ assert_fails "Removed skills — re-added manifest entry caught" "names the remo
 restore "$file"
 
 # Case 17: IV3 — the inline verification losing a verdict term must fail.
+# The refutation rules that also name NEEDS-CONTEXT moved verbatim to
+# references/semantic-review.md, so only the SKILL.md occurrences are mutated.
 file="skills/e2e-reviewer/SKILL.md"
 backup "$file"
 mutate "$file" "CONFIRMED / FALSE-POSITIVE / NEEDS-CONTEXT" "CONFIRMED / FALSE-POSITIVE"
 mutate "$file" "Keep unresolved cases explicitly NEEDS-CONTEXT" "Keep unresolved cases explicitly uncertain"
-mutate "$file" "source justifies NEEDS-CONTEXT only when" "source justifies doubt only when"
 mutate "$file" "FALSE-POSITIVE, NEEDS-CONTEXT or SKIPPED-DORMANT" "FALSE-POSITIVE or SKIPPED-DORMANT"
 assert_fails "Inline verdict IV3 — inline verification drops a verdict term" "inline verification missing verdict term NEEDS-CONTEXT"
 restore "$file"
@@ -1157,8 +1169,8 @@ for file in README.ko.md README.ja.md README.zh-cn.md; do
   backup "$file"
   mutate \
     "$file" \
-    "npx --yes skills@1.5.21 add voidmatcha/e2e-skills -g --all" \
-    "npx --yes skills@1.5.21 add voidmatcha/e2e-skillz -g --all"
+    "npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.10.3 --skill '*' -g -a codex " \
+    "npx --yes skills@1.5.21 add voidmatcha/e2e-skillz#v3.10.3 --skill '*' -g -a codex "
   assert_fails \
     "README i18n parity — $file install command drift" \
     "$file canonical install commands differ from README.md"
@@ -1211,23 +1223,70 @@ assert_fails "e2e-debugger — inline repair fallback removed" \
   "missing contract phrase 'both paths must reach the same outcome'"
 restore "$file"
 
-# Quick start begins with the memo, then shared install and static scan.
+# Quick start begins with the read-only scan, then the shared install.
 file="README.md"
 backup "$file"
-mutate "$file" "guidance --host codex --project . --memo" "guidance --host codex --project . --policy"
-assert_fails "README quick start — memo command is required first" \
-  "README.md quick start must follow memo, install, scan order"
+mutate "$file" \
+  $'```bash\nnpx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.3 e2e-skills scan tests/ --format text\n```' \
+  $'```bash\nnpx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.3 e2e-skills scan tests/ --format text --fail-on p0\n```'
+assert_fails "README quick start — read-only scan is required first" \
+  "README.md quick start must follow scan, install order"
+restore "$file"
+
+# The optional memo command moved to the shared installation guide.
+file="docs/installation.md"
+backup "$file"
+mutate_all "$file" "guidance --host codex --project . --memo" "guidance --host codex --project . --policy"
+assert_fails "README memo — installation guide keeps the memo command" \
+  "README.md installation guide missing the memo command"
 restore "$file"
 
 file="README.md"
 backup "$file"
 mutate \
   "$file" \
-  "npx --yes skills@1.5.21 add voidmatcha/e2e-skills -g --all" \
-  "npx --yes skills@1.5.21 add voidmatcha/e2e-skills -g"
+  "npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.10.3 --skill '*' -g -a claude-code " \
+  "npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.10.3 -g --all "
 assert_fails \
-  "README install — the one primary skills CLI command is required" \
-  "README.md install must lead with exactly one shared skills CLI command"
+  "README install — the Claude Code and Codex commands are required" \
+  "README.md install must lead with exactly one Claude Code and Codex skills CLI block"
+restore "$file"
+
+# The skills install names the release tag that matches the scanner pin, so a
+# fresh install is the same release `doctor` bundles.
+file="README.md"
+backup "$file"
+mutate_all "$file" "add voidmatcha/e2e-skills#v3.10.3 " "add voidmatcha/e2e-skills "
+assert_fails \
+  "README install — skills must be pinned to the release tag" \
+  "README.md skills install ref and scanner pins must all name release"
+restore "$file"
+
+file="README.md"
+backup "$file"
+mutate_all "$file" "e2e-skills-scanner@3.10.3 e2e-skills scan tests/" "e2e-skills-scanner@3.9.0 e2e-skills scan tests/"
+assert_fails \
+  "README install — scanner pin must match the skills release" \
+  "README.md skills install ref and scanner pins must all name release"
+restore "$file"
+
+# Functional and docs pins outside the READMEs must follow the manifest version,
+# so a release bump cannot leave the GitHub Action scanning an old package.
+release="$(python3 -c 'import json; print(json.load(open(".claude-plugin/plugin.json"))["version"])')"
+file="scripts/actions/scan.mjs"
+backup "$file"
+mutate "$file" "e2e-skills-scanner@${release}';" "e2e-skills-scanner@0.0.1';"
+assert_fails \
+  "Release pins: the Action PACKAGE must name the release" \
+  "scripts/actions/scan.mjs: PACKAGE must be @voidmatcha/e2e-skills-scanner@${release}"
+restore "$file"
+
+file="docs/scanner-cli.md"
+backup "$file"
+mutate "$file" "The commands below pin \`${release}\`" "The commands below pin \`0.0.1\`"
+assert_fails \
+  "Release pins: a prose pin in the scanner docs must name the release" \
+  "docs/scanner-cli.md:5: pins 0.0.1, expected release ${release}"
 restore "$file"
 
 file="README.md"
@@ -1385,7 +1444,7 @@ restore "$file"
 if [ "$PARITY_SHARD_INDEX" -ne 0 ]; then
   echo ""
   echo "========================================"
-  echo "  Drift smoke: $PASS passed, $FAIL failed"
+  echo "  Drift smoke: $PASS passed, $FAIL failed (review runs: $TARGETED_REVIEWS targeted, $FULL_REVIEWS full)"
   echo "========================================"
   [ "$FAIL" -gt 0 ] && exit 1
   exit 0
@@ -1652,7 +1711,7 @@ rm -rf "$SCAN_FIXDIR"
 
 echo ""
 echo "========================================"
-echo "  Drift smoke: $PASS passed, $FAIL failed"
+echo "  Drift smoke: $PASS passed, $FAIL failed (review runs: $TARGETED_REVIEWS targeted, $FULL_REVIEWS full)"
 echo "========================================"
 
 [ "$FAIL" -gt 0 ] && exit 1

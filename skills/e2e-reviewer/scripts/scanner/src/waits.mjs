@@ -4,6 +4,57 @@
 import { member, unwrap, walk, isWritten, ts, PLAYWRIGHT_TEST_MODULES } from './source.mjs';
 import { createReceivers } from './receivers.mjs';
 
+// Common fixed-duration units (`2 * 1000`, `1000 + 500`) are still sleeps.
+// Resolve same-file immutable const aliases as well, but never parameters,
+// imports, coercion, calls or mutable bindings. Shared depth/work budgets bound
+// both long alias chains and repeatedly expanded arithmetic trees.
+function fixedDuration(node, source, checker, state = { remaining: 128, seen: new Set() }, depth = 0) {
+  node = unwrap(node);
+  if (depth > 16 || --state.remaining < 0) return null;
+  if (ts.isNumericLiteral(node)) {
+    const value = Number(node.text);
+    return Number.isFinite(value) ? value : null;
+  }
+  if (ts.isIdentifier(node)) {
+    const symbol = checker.getSymbolAtLocation(node);
+    const declaration = symbol?.declarations?.length === 1 ? symbol.declarations[0] : null;
+    if (!declaration || !ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name) ||
+        declaration.getSourceFile() !== source || !declaration.initializer ||
+        !(declaration.parent.flags & ts.NodeFlags.Const) || declaration.end > node.getStart(source) ||
+        state.seen.has(symbol) || isWritten(source, checker, symbol)) return null;
+    state.seen.add(symbol);
+    const value = fixedDuration(declaration.initializer, source, checker, state, depth + 1);
+    state.seen.delete(symbol);
+    return value;
+  }
+  if (ts.isPrefixUnaryExpression(node) &&
+      [ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken].includes(node.operator)) {
+    const value = fixedDuration(node.operand, source, checker, state, depth + 1);
+    return value === null ? null : node.operator === ts.SyntaxKind.MinusToken ? -value : value;
+  }
+  if (!ts.isBinaryExpression(node) ||
+      ![ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken,
+        ts.SyntaxKind.SlashToken].includes(node.operatorToken.kind)) return null;
+  const left = fixedDuration(node.left, source, checker, state, depth + 1);
+  const right = fixedDuration(node.right, source, checker, state, depth + 1);
+  if (left === null || right === null) return null;
+  const value = node.operatorToken.kind === ts.SyntaxKind.PlusToken ? left + right :
+    node.operatorToken.kind === ts.SyntaxKind.MinusToken ? left - right :
+      node.operatorToken.kind === ts.SyntaxKind.SlashToken ? left / right : left * right;
+  return Number.isFinite(value) ? value : null;
+}
+
+// Cypress also accepts network alias waits. Recognize literal alias strings and
+// inline arrays only; bindings retain their existing review obligation because
+// resolving their network semantics is separate from numeric-duration proof.
+function networkAliases(node, state = { remaining: 128 }, depth = 0) {
+  node = unwrap(node);
+  if (depth > 16 || --state.remaining < 0) return false;
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text.startsWith('@') && node.text.length > 1;
+  return depth === 0 && ts.isArrayLiteralExpression(node) && node.elements.length > 0 &&
+    node.elements.every(element => networkAliases(element, state, depth + 1));
+}
+
 export function waits(bytes, filename, { scope } = {}) {
   const receivers = createReceivers(bytes, filename, { scope });
   if (receivers.diagnostics.length) return { findings: [], diagnostics: receivers.diagnostics };
@@ -54,8 +105,11 @@ export function waits(bytes, filename, { scope } = {}) {
       if (!provenance.complete) diagnostic(access.object, provenance.reasons.join('; '));
       if (provenance.kind !== 'cypress-runtime' || !provenance.complete) return;
       const value = unwrap(node.arguments[0]);
-      if (ts.isNumericLiteral(value)) patternId = '#9b';
+      const duration = fixedDuration(value, source, checker);
+      if (duration !== null && duration >= 0) patternId = '#9b';
+      else if (networkAliases(value)) return;
       else if (ts.isIdentifier(value) && node.arguments.length === 1) { patternId = '#9b'; disposition = 'candidate'; }
+      else diagnostic(value, 'Cypress wait duration or network alias could not be proven');
     }
     if (!patternId) return;
     const start = node.expression.getStart(source), position = source.getLineAndCharacterOfPosition(start);

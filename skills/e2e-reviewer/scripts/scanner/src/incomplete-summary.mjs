@@ -22,6 +22,9 @@ const RECEIVER_HINTS = {
 };
 
 const CODE_HINTS = {
+  'detector-failed': 'The named analysis pass failed; inspect this file manually and rerun the scan after the failure is fixed.',
+  'no-files-analysed': 'Spec files exist under the scan root but none was analysed (every file matched an exclusion); scan the directory that holds the specs or review them manually. Nothing was checked.',
+  'excluded-spec': 'A TypeScript spec sits under build/, out/ or coverage/, which the scanner excludes as generated output; move authored specs out of those directories or review them manually. They were not checked.',
   'import-unpinned': 'Use a resolvable source import inside the pinned project, or an explicit --trust-module declaration for a reviewed package entry; imported behavior was not checked.',
   'import-missing': 'Restore the missing relative source import or correct its path, then re-scan; the importing behavior was not checked.',
   'import-extension-unsupported': 'Move test-relevant helper behavior to a supported JS/TS source import or review the unsupported import manually; its effect was not checked.',
@@ -40,11 +43,12 @@ const GENERIC_HINT = 'No specific remediation is known for this reason; inspect 
 // carry arbitrary strings, which the existing text report never printed.
 const PUBLIC_DETECTORS = new Set([...Object.keys(RECEIVER_HINTS), 'controlFlow', 'credentials',
   'importSnapshot', 'inventory', 'projectEslint', 'revalidate', 'suiteData',
-  'cypressAssignment', 'cypressCallbacks', 'reviewCandidates', 'scope', 'readCandidate', 'analysis']);
+  'cypressAssignment', 'cypressCallbacks', 'reviewCandidates', 'scope', 'readCandidate', 'analysis',
+  'analyzeConfiguration', 'playwrightWaitTimeouts', 'runnerScope', 'runnerExits', 'applyJustified', 'handoffDiagnostics']);
 const PUBLIC_CODES = new Set([...Object.keys(CODE_HINTS), ...IMPORT_DIAGNOSTIC_CODES,
   ...PROJECT_ESLINT_DIAGNOSTIC_CODES, 'analysis-unknown', 'provenance-unsupported',
   'import-out-of-scope', 'inventory-unknown', 'unsupported-filename-encoding',
-  'unsupported-entry', 'project-context-unavailable', 'unsupported-filename', 'fingerprint-unavailable',
+  'unsupported-entry', 'excluded-spec', 'no-files-analysed', 'project-context-unavailable', 'unsupported-filename', 'fingerprint-unavailable',
   'project-context-drift', 'inventory-unavailable', 'invalid-baseline', 'root-drift', 'removed', 'added',
   'identity-drift', 'unanalyzed-drift', 'aliased-drift', 'scope-incomplete',
   'unsupported-whitespace', 'unterminated-lexical-context',
