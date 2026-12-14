@@ -3006,6 +3006,58 @@ def assert_p0_candidates_skip_provably_safe_shapes() -> None:
             if item["patternId"] in {"#4a", "#5a"}] == [("#4a", 26, "confirmed")], result.report
 
 
+def assert_outcome_context_hints_and_guards() -> None:
+    """Round 5/6 false-positive shapes (after-hook cleanup, route-handler
+    plumbing, toPass retries, recovery and optional-prompt gates) are listed P2
+    review hints outside the P0 counts; the real false-green shapes beside them
+    (a delete gated on visibility, a later check of another subject, an early
+    return past the outcome) keep P0, and an if/else that accepts either
+    outcome of the observed result is a P0 candidate."""
+    hints = node_scan_fixture("outcome-context-hints.spec.ts")
+    assert hints.returncode == 0, hints.stdout
+    assert hints.report["execution"]["diagnostics"] == [], hints.report
+    rows = sorted({(item["patternId"], item["line"], item["severity"], (item.get("reviewHint") or {}).get("rule"))
+                   for item in hints.report["findings"] if item["patternId"] in {"#3", "#5a"}})
+    assert rows == [("#3", 6, "P2", "after-hook-cleanup"), ("#3", 23, "P2", "mock-handler"), ("#3", 31, "P2", "retry-wrapper"),
+                    ("#5a", 7, "P2", "after-hook-cleanup"), ("#5a", 18, "P2", "mock-handler"),
+                    ("#5a", 38, "P2", "gate-rechecked"), ("#5a", 47, "P2", "optional-prompt")], rows
+    guards = node_scan_fixture("outcome-context-guards.spec.ts")
+    assert guards.returncode == 1, guards.stdout
+    rows = sorted({(item["patternId"], item["line"], item["severity"]) for item in guards.report["findings"]
+                   if item["patternId"] == "#5a"})
+    assert rows == [("#5a", 5, "P0"), ("#5a", 14, "P0"), ("#5a", 23, "P0"), ("#5a", 34, "P0")], rows
+    # Line 34 accepts either outcome of the observed status; line 44 branches
+    # on the test parameter and stays silent.
+    assert [item["variant"] for item in guards.report["findings"] if item["patternId"] == "#5a" and item["line"] == 34] == ["either-outcome"]
+    assert not any(item.get("reviewHint") for item in guards.report["findings"]), guards.report
+
+
+def assert_suite_hook_page_resolves() -> None:
+    """A suite-local `let page` assigned once from a fresh newPage() in
+    beforeAll resolves for later hooks, nested suites and test.step reads, so
+    the scan is COMPLETE and a weak matcher on it is a confirmed P0."""
+    result = node_scan_fixture("suite-hook-page.spec.ts")
+    assert result.returncode == 1, result.stdout
+    assert result.report["execution"]["diagnostics"] == [], result.report
+    assert [(item["patternId"], item["severity"], item["disposition"], item["line"])
+            for item in result.report["findings"] if item["severity"] == "P0"] == [("#4f", "P0", "confirmed", 28)], result.report
+
+
+def assert_suite_hook_destructured_page_is_type_only() -> None:
+    """A Page-annotated suite `let page` written once in beforeAll by a
+    destructured setup-helper assignment, through `const { beforeAll,
+    describe } = test` aliases, is no longer a mutable binding: it proves the
+    declared type only, so a weak matcher on it is a P0 candidate, never a
+    confirmed finding, and the hard assertion beside it stays silent."""
+    fixture = EVAL_FILES / "suite-hook-destructured.spec.ts"
+    # The only unresolved location is the type-only #4f subject itself.
+    result = node_scan(fixture, expected_diagnostics=source_diagnostics(fixture, [
+        ("provenance-unsupported", "assertions", fixture.name, 659,
+         "page.getByRole('button', { name: 'Delete' })")]))
+    assert [(item["patternId"], item["severity"], item["disposition"], item["line"])
+            for item in result.report["findings"] if item["severity"] == "P0"] == [("#4f", "P0", "candidate", 21)], result.report
+
+
 def assert_helper_objects_and_read_only_data_resolve() -> None:
     """A field of an object-of-Locators helper and plain data that is rewritten,
     mapped, or passed to a read-only same-file helper resolve instead of making
@@ -7676,6 +7728,8 @@ def main() -> None:
         assert_same_file_helpers_and_literal_loops_resolve,
         assert_generated_spec_shapes_resolve,
         assert_p0_candidates_skip_provably_safe_shapes,
+        assert_outcome_context_hints_and_guards, assert_suite_hook_page_resolves,
+        assert_suite_hook_destructured_page_is_type_only,
         assert_helper_objects_and_read_only_data_resolve,
         assert_field_scan_shapes_narrow_p0_candidates,
         assert_settle_and_sentinel_shapes_narrow_p0_candidates,
