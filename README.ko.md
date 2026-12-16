@@ -22,12 +22,12 @@
 <a href="README.md">English</a> | <strong>한국어</strong> | <a href="README.ja.md">日本語</a> | <a href="README.zh-cn.md">简体中文</a>
 </p>
 
-<!-- README-CANONICAL-REVISION: sha256=8c1c7cf609a14a001b394fb46b9171adb4d83231563426e925673b7e921ac173; bytes=exact-README.md-UTF-8; translation-quality=not-attested -->
+<!-- README-CANONICAL-REVISION: sha256=fcdd5f11fd364a21ce6321dce4513908088f4a7582ec110965713b4ee8ca1f91; bytes=exact-README.md-UTF-8; translation-quality=not-attested -->
 
 **false-green 테스트**는 이름에 적힌 동작이 제대로 동작하지 않는데도 통과하는 E2E 테스트입니다(always-passing test, vacuous assertion이라고도 합니다). `e2e-skills`는 Claude Code, Codex를 비롯한 50개 이상의 coding agent에서 쓰는 Playwright와 Cypress E2E 테스트용 오픈소스 skill 3개와 무료 command line scanner로 구성됩니다. 테스트에서 false-green 테스트를 찾고, 그렇게 통과할 수 없는 테스트를 작성하고 고치도록 돕습니다. 결과는 agent가 바로 처리할 수 있도록 문제마다 줄, 근거, 수정안을 담습니다.
 
-- **흔합니다.** star 1k 이상이고 사람이 관리하는 인기 프로젝트 약 20곳 중 1곳에, 로그인, 결제, 데이터 삭제 같은 핵심 흐름을 검사하는 false-green 테스트가 있습니다. 그중 7곳에서는 일부러 기능이 동작하지 않게 바꿔 봤는데도 테스트가 계속 통과했습니다([방법과 한계](docs/benchmarks/false-green-evidence-20261127.md#1-prevalence-sweep)).
-- **대부분 잡아냅니다.** 테스트 전에 따로 떼어 둔 실제 버그 두 묶음에서, 나중에 maintainer가 고친 false green 179개 중 145개를 잡았습니다([방법과 한계](docs/benchmarks/false-green-evidence-20261127.md#4-holdout-catching-false-greens-the-tools-have-not-seen)).
+- **흔합니다.** 공개 저장소 998곳을 조사한 결과, star 1k 이상이고 사람이 관리하는 인기 프로젝트 약 20곳 중 1곳에, 로그인, 결제, 데이터 삭제 같은 핵심 흐름을 검사하는 false-green 테스트가 있습니다. 그중 7곳에서는 일부러 기능이 동작하지 않게 바꿔 봤는데도 테스트가 계속 통과했습니다([방법과 한계](docs/benchmarks/false-green-evidence-20261127.md#1-prevalence-sweep)).
+- **대부분 잡아냅니다.** 테스트 전에 따로 떼어 둔 실제 버그 두 묶음에서, scanner와 front-door ESLint 설정으로 찾은 후보를 Claude Opus가 하나씩 검증해 나중에 maintainer가 고친 false green 179개 중 145개를 잡았고, 정상 줄 314개 중 57개도 문제로 표시했습니다([방법과 한계](docs/benchmarks/false-green-evidence-20261127.md#4-holdout-catching-false-greens-the-tools-have-not-seen)).
 - **maintainer가 수정을 받아들였습니다.** 리뷰 결과로 Storybook, code-server, Strapi, Ghost, SvelteKit 등에서 PR 16개가 merge됐습니다 ([16개 전체](#merged-upstream-fixes)).
 
 검출률은 2026년 12월에 3.10.0으로 다시 측정했고, 실태 조사는 2026년 11월에 했습니다.
@@ -52,7 +52,7 @@
 <p align="center"><a href="https://github.com/user-attachments/assets/4457b99a-f6f4-4023-94d3-cbf3a48387d6"><img src="docs/assets/demo-short.gif" alt="리팩터링으로 POST /api/like 호출이 빠졌습니다. 화면만 보는 테스트는 통과하고, POST가 보내지지 않아 request를 확인하는 테스트는 실패합니다." width="80%" /></a></p>
 
 <p align="center">
-  <sub>리팩터링으로 POST /api/like 호출이 빠졌습니다. 화면에 Liked가 보이니 UI만 보는 테스트는 통과하고, request까지 확인하는 테스트는 실패합니다. <a href="https://github.com/user-attachments/assets/4457b99a-f6f4-4023-94d3-cbf3a48387d6">전체 영상</a>을 보거나 <a href="examples/optimistic-like-demo/README.md">직접 실행해 보세요</a>.</sub>
+  <sub>리팩터링으로 POST /api/like 호출이 빠졌습니다. 화면에 Liked가 보이니 UI만 보는 테스트는 통과하고, request까지 확인하는 테스트는 실패합니다. 두 번째 결함은 저장이 거부됐을 때의 rollback을 지웁니다. 성공 경로 테스트는 계속 통과하고 거부 경로 테스트만 실패합니다. <a href="https://github.com/user-attachments/assets/4457b99a-f6f4-4023-94d3-cbf3a48387d6">전체 영상</a>을 보거나 <a href="examples/optimistic-like-demo/README.md">직접 실행해 보세요</a>.</sub>
 </p>
 
 ## Playwright, Cypress 테스트를 30초 만에 scan하기
@@ -60,7 +60,7 @@
 설치도, 프로젝트 변경도 없고 읽기만 합니다(Node.js 22 이상):
 
 ```bash
-npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.4 e2e-skills scan tests/ --format text
+npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.5 e2e-skills scan tests/ --format text
 ```
 
 확정된 문제를 먼저 보여주고, 그다음 리뷰가 필요한 후보를 보여줍니다. 종료 코드 1은 확정된 핵심(P0) 문제를 찾았다는 뜻입니다. `INCOMPLETE`는 코드 일부를 분석하지 못했다는 뜻이니, 저장소 루트 대신 E2E 폴더를 지정해 주세요([scanner 가이드](docs/scanner-cli.md)).
@@ -74,8 +74,8 @@ Read https://github.com/voidmatcha/e2e-skills/blob/main/SETUP.md, set up e2e-ski
 ```
 
 ```bash
-npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.10.4 --skill '*' -g -a claude-code   # Claude Code
-npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.10.4 --skill '*' -g -a codex         # Codex
+npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.10.5 --skill '*' -g -a claude-code   # Claude Code
+npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.10.5 --skill '*' -g -a codex         # Codex
 ```
 
 리뷰와 실패 테스트 수정은 바로 쓸 수 있습니다. 테스트 생성은 프로젝트마다 한 번 설정이 필요합니다. 다른 agent, plugin 설치, `e2e-skills doctor`로 문제 해결하기는 [설치 가이드](docs/installation.md)를 참고해주세요. 선택 사항: 프로젝트의 `AGENTS.md`나 `CLAUDE.md`에 [테스트 작성 메모](docs/test-authoring-memo.md#the-memo)를 추가할 수 있습니다([방법](docs/installation.md#optional-memo-and-failure-policy)).
@@ -99,7 +99,7 @@ npx --no-install playwright init-agents --loop=codex    # Codex
 <details>
 <summary>다른 agent, plugin 설치, 문제 해결</summary>
 
-다른 [지원 agent](https://github.com/vercel-labs/skills#supported-agents)에는 같은 명령에 `-a <agent>`를 사용해주세요. 모든 agent가 필요한 경우가 아니라면 `--all`(`npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.10.4 -g --all`)은 피해주세요. 지원하는 50개 이상의 agent마다 홈 폴더에 dot 디렉터리를 만들고, 전역 설치를 지원하지 않는 agent에 대해서는 실패를 보고합니다. 새 agent 세션을 시작한 뒤 skill 목록(예: Claude Code의 `/skills`)에 `e2e-reviewer`, `e2e-debugger`, `playwright-test-generator`가 보이는지 확인해주세요. CLI와 skills 릴리스(`#v3.10.4`, scanner와 같은 릴리스)는 고정되어 있습니다.
+다른 [지원 agent](https://github.com/vercel-labs/skills#supported-agents)에는 같은 명령에 `-a <agent>`를 사용해주세요. 모든 agent가 필요한 경우가 아니라면 `--all`(`npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.10.5 -g --all`)은 피해주세요. 지원하는 50개 이상의 agent마다 홈 폴더에 dot 디렉터리를 만들고, 전역 설치를 지원하지 않는 agent에 대해서는 실패를 보고합니다. 새 agent 세션을 시작한 뒤 skill 목록(예: Claude Code의 `/skills`)에 `e2e-reviewer`, `e2e-debugger`, `playwright-test-generator`가 보이는지 확인해주세요. CLI와 skills 릴리스(`#v3.10.5`, scanner와 같은 릴리스)는 고정되어 있습니다.
 
 skills CLI 대신 같은 세 skill을 plugin으로 설치할 수도 있습니다. 둘 중 하나만 사용해주세요. plugin skill은 namespace가 붙기 때문에 둘 다 설치하면 모든 skill이 두 번 로드됩니다.
 
@@ -118,7 +118,7 @@ codex plugin add e2e-skills@voidmatcha
 skill이 보이지 않거나 생성이 계속 준비되지 않으면 설치된 skill, 공식 agent와 MCP 설정을 확인하는 읽기 전용 진단을 실행해주세요.
 
 ```bash
-npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.4 e2e-skills doctor --host claude --project /path/to/playwright-project
+npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.5 e2e-skills doctor --host claude --project /path/to/playwright-project
 ```
 
 `doctor`는 Node.js 22.20+가 필요합니다. Codex에서는 `--host codex`를 사용해주세요. 이 명령은 JSON 보고서를 출력한 뒤, 다음에 할 일을 번호로 정리한 짧은 요약을 보여줍니다. 종료 코드 1은 확인한 항목 중 빠졌거나 다른 것이 있다는 뜻입니다. 이 패키지와 다르다고 나온 skill(다른 릴리스이거나 직접 수정한 경우)도 그대로 로드됩니다. 사전 요구 사항, 프로젝트 설정까지 준비하는 installer, 수동 설정은 [설치 가이드](docs/installation.md)를 참고해주세요.
@@ -151,6 +151,8 @@ macOS와 Linux(Windows는 아래 참고), scanner는 Node.js 22+, Playwright와 
 ```text
 Review my Playwright tests in tests/e2e with e2e-reviewer.
 ```
+
+디렉터리 리뷰는 모든 spec을 처음부터 끝까지 읽으므로 스위트가 클수록 비용도 커집니다. pull request나 파일 몇 개만 리뷰하려면 프롬프트에 디렉터리 대신 그 대상을 적으세요.
 
 **실패하는 테스트 고치기**는 `e2e-debugger`: CI나 로컬에서 테스트가 실패할 때 씁니다.
 
@@ -186,7 +188,7 @@ Generate Playwright E2E coverage for apps/web/e2e.
 | 하고 싶은 일 | skill | 결과 | 하는 일 |
 | --- | --- | --- | --- |
 | Playwright, Cypress 테스트나 PR 리뷰 | [`e2e-reviewer`](skills/e2e-reviewer/SKILL.md) | 문제 등급(P0/P1/P2)별 문제와 근거, 수정안. PR이면 각 문제가 새로 생겼는지, 나빠졌는지, 원래 있었는지도 구분 | 기본은 읽기만 합니다. 요청할 때만 수정을 적용합니다 |
-| 실패하거나 flaky한 테스트 수정 | [`e2e-debugger`](skills/e2e-debugger/SKILL.md) | 원인(FLAKY, APP-REGRESSION, TEST-DEFECT-FIXED, ENV, UNCLEAR)과 테스트만 고치는 안전한 수정 | 한 번 물어본 뒤 테스트를 3번 다시 실행합니다. 제품 코드는 고치지 않고 assertion도 약하게 만들지 않습니다 |
+| 실패하거나 flaky한 테스트 수정 | [`e2e-debugger`](skills/e2e-debugger/SKILL.md) | 원인(FLAKY, APP-REGRESSION, TEST-DEFECT-FIXED, ENV, UNCLEAR). 테스트 결함이 확인되면 테스트만 고치는 안전한 수정, FLAKY면 적용하지 않은 수정 제안 | 한 번 물어본 뒤 테스트를 3번 다시 실행합니다. 제품 코드는 고치지 않고 assertion도 약하게 만들지 않습니다 |
 | Playwright 테스트 생성 | [`playwright-test-generator`](skills/playwright-test-generator/SKILL.md) | 실제 화면을 보고 만든 spec, scanner 검사와 실행 결과 포함 | 승인된 로컬 주소에서 브라우저를 열고 테스트 파일을 씁니다 |
 | agent 없이 검사 | `e2e-skills scan` | 대상 프로젝트의 패키지를 설치하지 않고 찾은 문제 후보 | 읽기만 합니다 |
 
@@ -232,7 +234,7 @@ test('shows the welcome message', async ({ page }) => {
 함께 제공되는 scanner는 별도 설정 없이, 실제 결과를 확인하지 않고도 통과하는 테스트 코드를 찾아냅니다. 아래는 텍스트 보고서입니다(`--format text`를 빼면 같은 결과를 JSON으로 출력합니다).
 
 ```console
-$ npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.4 e2e-skills scan tests/ --format text
+$ npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.5 e2e-skills scan tests/ --format text
 Node source scan (canonical report view)
 Status: COMPLETE; confirmed P0: 2, P0 candidates: 0, unresolved locations: 0.
 Next:
@@ -436,6 +438,7 @@ jobs:
 - [scanner와 GitHub Action](docs/scanner-cli.md): 옵션, 종료 코드, INCOMPLETE, CI
 - [False-green 사례집](docs/false-green-casebook.md): merge된 upstream 수정에서 뽑은 10가지 모양과 공개된 diff, 항상 통과했던 이유
 - [E2E test smell 24개](docs/e2e-test-smells.md): 패턴 목록, 그리고 [AI가 쓴 테스트 리뷰 가이드](docs/review-ai-generated-e2e-tests.md)
+- 방법 안내(영어): [테스트가 실제로 버그를 잡는지 확인하기](docs/do-my-e2e-tests-catch-bugs.md), [Playwright E2E 테스트의 mutation testing](docs/mutation-testing-playwright-e2e.md), [AI agent로 flaky 테스트 디버깅하기](docs/debug-flaky-e2e-tests-with-ai-agent.md), [항상 통과하는 테스트를 잡는 linter](docs/eslint-front-door.md#is-there-a-linter-for-playwright-or-cypress-tests-that-always-pass)
 - [근거와 한계](docs/benchmarks/false-green-evidence-20261127.md): 빈도, holdout, 검출, 오탐, 비용. [벤치마크 현황과 실패 결과](benchmarks/STATUS.md)
 - 발표: [Can You Trust E2E Tests That Pass?](https://voidmatcha.art/talks/awskrug-e2e-2026-en)(AWSKRUG 프론트엔드 밋업), [Green Isn’t Proof](https://voidmatcha.art/talks/react-day-berlin-2026-en)(React Day Berlin 2026)
 
@@ -445,7 +448,7 @@ jobs:
 skill을 설치하지 않고 로컬이나 CI에서 scanner를 실행할 수 있습니다(Node.js 22+ 필요).
 
 ```bash
-npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.4 e2e-skills scan path/to/tests --format text
+npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.5 e2e-skills scan path/to/tests --format text
 ```
 
 reviewer에도 같은 scanner가 포함되어 있습니다. scanner는 코드 형태가 규칙과 일치한다고 확인한 항목과 아직 확인이 필요한 후보를 구분해 보고합니다. 테스트를 실행하거나 테스트가 의도한 동작을 검증하는지 판단하지는 않습니다. TypeScript 파서는 함께 제공됩니다. 기본 설정에서 번들 scanner는 tool을 내려받거나 프로젝트 설정을 불러오지 않습니다.
