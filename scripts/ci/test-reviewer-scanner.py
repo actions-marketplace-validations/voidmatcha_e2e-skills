@@ -953,14 +953,14 @@ def assert_same_line_helper_missing_await() -> None:
 
         (root / "mixed-inline.spec.ts").write_text(
             "import { expect, test } from '@playwright/test';\n"
-            "test('multiple assertions', async ({ page }) => {\n"
-            "  async function safe() { expect(42).toBe(42); await expect(page.getByRole('status')).toBeVisible(); }\n"
+            "test('multiple assertions', async ({ page }) => { const total = Number('42');\n"
+            "  async function safe() { expect(total).toBe(42); await expect(page.getByRole('status')).toBeVisible(); }\n"
             "  await safe();\n"
             "  async function missing() { expect(page.getByRole('status')).toBeVisible(); await expect(page.getByRole('main')).toBeVisible(); }\n"
             "  await missing();\n"
-            "  expect(page.getByRole('footer')).toBeVisible(); if (true) { expect(42).toBe(42); }\n"
-            "  expect(42).toBe(42); await expect(page.getByRole('aside')).toBeVisible();\n"
-            "  expect(42).toBe(42); expect(page.getByRole('nav')).toBeVisible();\n"
+            "  expect(page.getByRole('footer')).toBeVisible(); if (true) { expect(total).toBe(42); }\n"
+            "  expect(total).toBe(42); await expect(page.getByRole('aside')).toBeVisible();\n"
+            "  expect(total).toBe(42); expect(page.getByRole('nav')).toBeVisible();\n"
             "});\n",
             encoding="utf-8",
         )
@@ -3029,7 +3029,7 @@ def assert_outcome_context_hints_and_guards() -> None:
     # Line 34 accepts either outcome of the observed status; line 44 branches
     # on the test parameter and stays silent.
     assert [item["variant"] for item in guards.report["findings"] if item["patternId"] == "#5a" and item["line"] == 34] == ["either-outcome"]
-    assert not any(item.get("reviewHint") for item in guards.report["findings"]), guards.report
+    assert not any(item.get("reviewHint") for item in guards.report["findings"] if item["patternId"] in {"#3", "#5a"}), guards.report
 
 
 def assert_suite_hook_page_resolves() -> None:
@@ -3085,15 +3085,17 @@ def assert_settle_and_sentinel_shapes_narrow_p0_candidates() -> None:
     """Development-data false-positive shapes: a literal-loop gate, an
     Animation.finished settle-wait, a boundingBox x, a findIndex result, a
     poll fallback that cannot pass and a discarded unroute are not P0
-    candidates; a boundingBox width >= 0, a swallowed reload before an
-    assertion and (since the E exclusion was withdrawn: the later assertion
-    need not depend on the skipped action) a state read gating only an
-    action still are."""
+    candidates; a boundingBox width >= 0 and a swallowed reload before an
+    assertion still are. A swallowed state read gating only a click on the
+    same Locator stays listed (the later assertion need not depend on the
+    skipped action), as a P2 optional-click review hint since 3.11.0."""
     result = node_scan_fixture("settle-and-sentinel-shapes.spec.ts")
     assert result.returncode == 0, result.stdout
     assert result.report["execution"]["diagnostics"] == [], result.report
     assert sorted((item["patternId"], item["line"]) for item in result.report["findings"]
-                  if item["severity"] == "P0") == [("#3", 19), ("#3", 29), ("#4a", 16)], result.report
+                  if item["severity"] == "P0") == [("#3", 29), ("#4a", 16)], result.report
+    assert [(item["severity"], item["reviewHint"]["rule"]) for item in result.report["findings"]
+            if item["patternId"] == "#3" and item["line"] == 19] == [("P2", "optional-click")], result.report
 
 
 def assert_conditional_paths_need_one_sided_assertions() -> None:
@@ -3752,11 +3754,10 @@ def assert_unreadable_fixture_module_fails_closed() -> None:
                 ("import-missing", "assertions", "login.spec.ts", login.read_text().index("expect(page"), "expect"),
             ])
             assert not finding_locations(current_blocked, "#4f", severity="P0", disposition="confirmed")
-            if shape == "fixture module":
-                assert f"login.spec.ts:{hit_line}:" in finding_locations(current_blocked, "#4f", severity="P0", disposition="candidate")
-            else:
-                # A missing standalone expect re-export has no pinned assertion binding.
-                assert current_blocked["findings"] == []
+            # Either way the owner of `expect` is unknown, so the written shape is
+            # one review candidate: never confirmed, and the scan stays incomplete.
+            assert f"login.spec.ts:{hit_line}:" in finding_locations(current_blocked, "#4f", severity="P0", disposition="candidate")
+            assert len(current_blocked["findings"]) == 1, (shape, current_blocked["findings"])
 
             for backend, overrides in backends.items():
                 label = (shape, backend)
@@ -7664,7 +7665,10 @@ def assert_main_inline_contract() -> None:
     assert contexts.report['counts'] == dict(total=49, p0=0, p1p2=27, triage=22, p0Candidate=1, ast=49, confirmed=27)
     assert [(item['patternId'], item['line'], item['disposition']) for item in contexts.report['findings']
             if item['severity'] == 'P0'] == [('#8a', 150, 'candidate')]
-    assert lines('#10c', 'candidate') >= {114}
+    # 'Open details' is a multi-word literal name: still a #10c finding at
+    # the receiver line, listed as a P2 multi-word-name review hint.
+    assert any(item['patternId'] == '#10c' and item['line'] == 114 and item['severity'] == 'P2' and
+               item.get('reviewHint', {}).get('rule') == 'multi-word-name' for item in contexts.report['findings'])
     assert_node_action_vocabulary()
 
 

@@ -43,7 +43,7 @@ const GENERIC_HINT = 'No specific remediation is known for this reason; inspect 
 // carry arbitrary strings, which the existing text report never printed.
 const PUBLIC_DETECTORS = new Set([...Object.keys(RECEIVER_HINTS), 'controlFlow', 'credentials',
   'importSnapshot', 'inventory', 'projectEslint', 'revalidate', 'suiteData',
-  'cypressAssignment', 'cypressCallbacks', 'reviewCandidates', 'scope', 'readCandidate', 'analysis',
+  'cypressAssignment', 'cypressCallbacks', 'reviewCandidates', 'unpinnedAssertions', 'scope', 'readCandidate', 'analysis',
   'analyzeConfiguration', 'playwrightWaitTimeouts', 'runnerScope', 'runnerExits', 'applyJustified', 'handoffDiagnostics']);
 const PUBLIC_CODES = new Set([...Object.keys(CODE_HINTS), ...IMPORT_DIAGNOSTIC_CODES,
   ...PROJECT_ESLINT_DIAGNOSTIC_CODES, 'analysis-unknown', 'provenance-unsupported',
@@ -68,6 +68,9 @@ export function publicCause(detector, code) {
 function compareText(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
 
 function hintFor(detector, code) {
+  // Keep the existing file disclosure policy in publicCause unchanged.
+  if (code === 'import-out-of-scope' || code === 'import-outside-scope')
+    return { hint: 'For a shared helper, scan the smallest approved directory containing both the test and the helper. If the import is excluded or outside that boundary, review it manually. Its behavior was not checked.', specificHint: true };
   if (code === 'provenance-unsupported' && Object.hasOwn(RECEIVER_HINTS, detector))
     return { hint: `${RECEIVER_HINTS[detector]} This code was not checked.`, specificHint: true };
   if (code === 'analysis-unknown' && detector === 'conditionalAssertions')

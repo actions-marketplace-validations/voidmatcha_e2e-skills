@@ -60,7 +60,7 @@ bash scripts/dev/reinstall-skills.sh
 
 `--plan` prints the selected groups and reasons without executing the suites. Shared security, syntax, documentation and contract checks always run during a scoped execution. The selector includes deleted paths and both sides of renames. Shared infrastructure changes, unknown paths or an unavailable comparison select the full suite. Scoped success lists what was omitted and does not claim full validation.
 
-Pull-request CI uses the same selector against the PR base. Main pushes, a weekly schedule and manual workflow runs execute `--all`. Before a release, run `--all` on the final stable snapshot:
+Pull-request CI uses the same selector against the PR base. Pushes to `main`, `next` and `release/**`, a weekly schedule and manual workflow runs execute `--all`. Before a release, run `--all` on the final stable snapshot:
 
 ```bash
 /bin/bash -p scripts/ci/ci-local.sh --all
@@ -157,7 +157,7 @@ These are enforced by CI. Breaking one fails the build.
 
 - **Pattern IDs are frozen.** 24 anti-pattern entries (`#1`–`#23` plus `#3b`), each with a P0/P1/P2 severity. Do not renumber, remove, or change the severity of an existing ID — downstream evals and external adopters depend on them. Severity meaning: **P0** = silently always passes, **P1** = poor diagnostics, **P2** = maintenance.
 - **English-only public surface.** `README.md`, `SKILL.md`, and `docs/` are English; CI enforces this. The sanctioned exception is root-level `README.<lang>.md` translations and the language-switcher line that links to them.
-- **Severity-first ordering.** Tables in `SKILL.md`, `README.md`, and `docs/e2e-test-smells.md` group by P0/P1/P2 in the same order.
+- **Severity-first ordering.** Tables in the skill references and `docs/e2e-test-smells.md` group by P0/P1/P2 in the same order.
 - **`// JUSTIFIED: <reason>` comments** document an intentional exception at the matching expression or supported callback/chain boundary, not an entire test or `describe` block. P0 candidates remain visible until the rationale is verified; `#7` (focused tests) has no exemption. Follow the exact [suppression rules](skills/e2e-reviewer/references/scanner-workflow.md#phase-1-mechanical-scan), never use a marker to hide a real finding.
 - **Keep security exemptions exact.** If a new tracked regression fixture copies a shipped scanner, record any justified HOL scanner false-positive exemption in both `.plugin-scanner.toml` and `scripts/ci/test-security-gates.py`. Historical copies stay in the external archive and do not need tracked-path exemptions.
 
@@ -165,10 +165,9 @@ These are enforced by CI. Breaking one fails the build.
 
 Pattern and failure-code semantics live in several files that must move together. CI fails fast if any one drifts. When you add or rename a pattern, update all of:
 
-- the relevant `skills/<name>/SKILL.md` (Quick Reference),
+- `skills/e2e-reviewer/references/pattern-ids.md` (the Quick Reference table),
 - `skills/e2e-reviewer/references/pattern-reference.md` (the per-pattern contract),
 - `docs/e2e-test-smells.md`,
-- the `README.md` pattern table,
 - the detector and report mappings in `packages/scanner/src/` (rebuild the installed bundle with `scripts/dev/build-scanner-runtime.py`; do not hand-edit generated files),
 - `scripts/ci/lib/reviewer_taxonomy_contract.py` (the stable reviewer ID/title/severity order).
 
@@ -179,14 +178,33 @@ Then:
 3. **Respect the severity contract.** P0 entries are silent-always-pass smells; do not downgrade them or promote P1/P2 into P0 just because they are easier to grep.
 4. **Preserve evaluated snapshot digests.** Product edits do not refresh old evidence. Run current contract tests; record a new evaluated-skill digest only in a new study or explicit evidence revision, keeping earlier results unchanged.
 5. **Run the shipped scripts on Linux.** `ci-local.sh` runs on macOS. After changes to shipped skills or their Linux suites are in a local commit, run `/bin/bash -p scripts/dev/linux-script-check.sh` from a worktree with no relevant dirty or untracked inputs. The default command archives `HEAD` and refuses worktree changes in `skills/**`, `README*.md`, `.github/workflows/e2e-smell-scan.yml`, `scripts/ci/ci-local.sh`, `scripts/ci/test-reviewer-scanner.py`, `scripts/ci/test-debugger-contracts.py`, `scripts/ci/test-*-debugger-*.py`, or `scripts/dev/linux-script-check.sh` rather than silently testing the previous commit. These paths are the product, documentation, workflow contract, and suites that the pinned Linux run actually reads. Passing an explicit `<revision>` intentionally validates only that immutable commit, which is how the pre-push hook checks the pushed revision. `--validate-inputs-only` checks this snapshot contract without Docker or network but does not run the Linux suites.
-6. **Run the generator host smoke tests** after changing `playwright-test-generator`'s `SKILL.md` or `thin-rules.md`: use the loopback app in [`scripts/evals/generator-live/writescope-demo/`](scripts/evals/generator-live/writescope-demo/RUNBOOK.md) and keep the transcripts. Cover the official-agent path when `init-agents` and MCP are already set up (thin rules prepended, correction of a seeded `#id` selector under the thin rules, correction of a separately seeded P0/P1 issue confirmed by the scanner before the run, one scoped test run), the agents not set up (guide shown, nothing installed or configured, no spec written), `e2e-reviewer` absent (gate reported as skipped and listed as not done), and a non-loopback `baseURL` (not delegated; a loopback stack is requested). It needs a model and a browser, so it is not part of CI; `scripts/ci/test-generator-router.py` is the offline contract.
+6. **Run the generator host smoke tests** after changing `playwright-test-generator`'s `SKILL.md` or `references/thin-rules.md`: use the loopback app in [`scripts/evals/generator-live/writescope-demo/`](scripts/evals/generator-live/writescope-demo/RUNBOOK.md) and keep the transcripts. Cover the official-agent path when `init-agents` and MCP are already set up (thin rules prepended, correction of a seeded `#id` selector under the thin rules, correction of a separately seeded P0/P1 issue confirmed by the scanner before the run, one scoped test run), the agents not set up (guide shown, nothing installed or configured, no spec written), `e2e-reviewer` absent (gate reported as skipped and listed as not done), and a non-loopback `baseURL` (not delegated; a loopback stack is requested). It needs a model and a browser, so it is not part of CI; `scripts/ci/test-generator-router.py` is the offline contract.
 7. **Keep historical pins immutable.** Archived thin-eval and other study snapshots describe their original actors and inputs. A changed shipped router needs new evidence; do not update an archived pin or redirect its comparison to make an old result cover new bytes.
 
 ## Releases
 
-An npm publish success message can mean the registry accepted the upload while the version is still processing. Retain the release tarball and `npm pack --json` output in the same external directory, then run `python3 scripts/dev/verify-npm-publication.py --pack-json /path/to/npm-pack.json --wait-seconds 180`. Exit 0 requires the public version, its integrity and the `latest` tag to match the prepared tarball; exit 2 means pending or unavailable, and exit 1 means conflicting registry evidence. This check never authenticates, publishes or installs. After it succeeds, install the exact version in a fresh temporary project and run the release smoke before claiming installation works. Do not retry publication just because a version is still processing.
+Work collects on `next` and reaches users as one release commit on `main`, about every one to two weeks. Only an urgent user-visible bug or security fix justifies an earlier release.
 
-A push to `main` that changes `skills/` is a release. `skills update` offers an update to existing installs whenever the skill folder's content hash on `main` (or `master`) changes, whatever the version says, while Claude Code plugin installs update only when the plugin `version` changes (see the [plugin version management docs](https://code.claude.com/docs/en/plugins-reference#version-management)). Unbumped changes on `main` therefore reach one install path and not the other. Bump the version in all three manifests and all three `SKILL.md` files in the same push, and keep unfinished work on a branch rather than on `main`. Outside user-visible bug fixes and security fixes, aim for at most about one release a week.
+Choose the number by what users notice:
+
+- **Patch** (`3.12.1`): a missed case or false alarm of an existing rule, skill wording, documentation.
+- **Minor** (`3.13.0`): a new rule, option or feature, or a different result with default settings.
+- **Major** (`4.0.0`): existing commands, configuration or pattern IDs stop working as before.
+
+A push to `main` that changes `skills/` is a release. `skills update` offers an update to existing installs whenever the skill folder's content hash on `main` (or `master`) changes, whatever the version says, while Claude Code plugin installs update only when the plugin `version` changes (see the [plugin version management docs](https://code.claude.com/docs/en/plugins-reference#version-management)). Unbumped changes on `main` therefore reach one install path and not the other.
+
+1. **Collect.** Open pull requests against `next`. Maintainers can push small, low-risk changes directly to `next`. Leave versions and npm publication to the release process.
+   Before preparing a release, a maintainer writes one summary under `## [Unreleased]` at the top of [CHANGELOG.md](CHANGELOG.md) on `next`. Aim for 3–5 short bullets about user-visible changes, including any required upgrade steps. Group related fixes. Individual pull requests need no changelog entry. The `finish` command uses this section verbatim for the GitHub Release.
+2. **Prepare.** From a clean checkout run `python3 scripts/dev/release.py prepare X.Y.Z`. It creates `release/X.Y.Z` from `main`, stages everything on `next` as one change, moves every current-version pin and dates the changelog. It lists the lines that still name the old version; check that each one describes the past. Nothing is committed yet.
+3. **Commit and test.** Write one release commit from the prepared draft and keep its `Released-from:` line, run `/bin/bash -p scripts/ci/ci-local.sh --all` and `/bin/bash -p scripts/ci/pre-push-security.sh`, and push the branch, which starts the full hosted CI. No pull request is needed. If CI fails, fix the problem on `next`, delete the release branch and prepare again.
+4. **Publish.** When CI has passed, run `git tag -a vX.Y.Z -m "e2e-skills X.Y.Z" && git push origin vX.Y.Z`. The Release workflow checks that the tag is one commit on top of `main` with passing CI, packs and installs the scanner, publishes it to npm and waits until the registry serves it.
+5. **Finish.** Run `python3 scripts/dev/release.py finish X.Y.Z` to see the plan, then again with `--yes`. It moves `main` to the tagged commit, moves the major tag that the GitHub Action uses, creates the GitHub release and merges `main` back into `next`. The tag and the npm version therefore exist before a README that names them is on `main`.
+
+The workflow uses npm [trusted publishing](https://docs.npmjs.com/trusted-publishers/), so the repository stores no npm token. The npm settings of `@voidmatcha/e2e-skills-scanner` must list this repository, the workflow file `release.yml` and permission to run `npm publish`.
+
+The workflow checks the tag and the single packed scanner before publishing. Only exit 3 from `--before-publish` allows an attempt. It requires a registry response for this package that lists its current release and omits the proposed version. If the registry is unavailable or the version exists with a different latest tag, stop and inspect the release state.
+
+To publish by hand when the workflow is unavailable, keep the tarball and the `npm pack --json` output in one external directory and run `python3 scripts/dev/verify-npm-publication.py --pack-json /path/to/npm-pack.json --wait-seconds 180` afterwards. An npm success message can mean that the version is still processing: exit 0 requires the public version, its integrity and the `latest` tag to match the tarball, exit 2 means pending or unavailable, and exit 1 means conflicting evidence. Do not publish again because a version is still processing.
 
 Release gate: `python3 scripts/ci/check-pending-markers.py` fails while any `<!-- PENDING-THIN-EVAL -->` marker remains in `README*.md`, `AGENTS.md`, or `CHANGELOG.md` and the manifest version is a plain release string. It is deliberately not part of `ci-local.sh`; run it and rewrite or remove the marked wording (or tag a prerelease) before tagging. Its self-test, `scripts/ci/test-pending-markers.py`, is in `ci-local.sh`.
 
@@ -196,7 +214,7 @@ Translated READMEs (`README.ko.md`, `README.ja.md`, `README.zh-cn.md`) follow th
 
 ## Pull request process
 
-1. Keep the change focused; unrelated cleanup belongs in a separate PR.
+1. Open it against `next`, not `main`. Keep the change focused; unrelated cleanup belongs in a separate PR.
 2. Run the verification gate above and confirm it is green.
 3. Write a descriptive title and a body that explains the *why*, links any related issue, and calls out any parity surface you touched.
 4. For a new anti-pattern, include the fixtures and eval assertions in the same PR.

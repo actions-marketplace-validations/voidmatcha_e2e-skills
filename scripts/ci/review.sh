@@ -425,9 +425,10 @@ plugin = load_manifest_json(pathlib.Path('.claude-plugin/plugin.json'))
 market = load_manifest_json(pathlib.Path('.claude-plugin/marketplace.json'))
 codex_plugin = load_manifest_json(pathlib.Path('.codex-plugin/plugin.json'))
 
-qr_match = re.search(r'## Quick Reference\s*\n(?:.*\n)*?((?:\|.*\n)+)', skill_text)
+ids_text = pathlib.Path('skills/e2e-reviewer/references/pattern-ids.md').read_text(encoding='utf-8')
+qr_match = re.search(r'# Pattern IDs\s*\n(?:.*\n)*?((?:\|.*\n)+)', ids_text)
 if not qr_match:
-    print('e2e-reviewer/SKILL.md: could not locate Quick Reference table', file=sys.stderr)
+    print('e2e-reviewer/references/pattern-ids.md: could not locate the Pattern IDs table', file=sys.stderr)
     sys.exit(1)
 
 qr_severity = {}
@@ -490,7 +491,7 @@ for label, ids in (
 ):
     for pid in ids:
         if not matches_qr(pid):
-            errors.append(f"{label}: pattern #{pid} has no matching base id in e2e-reviewer/SKILL.md Quick Reference")
+            errors.append(f"{label}: pattern #{pid} has no matching base id in e2e-reviewer/references/pattern-ids.md Quick Reference")
 
 # Check 1b: every QR base id must appear in docs/e2e-test-smells.md (reverse of Check 1)
 docs_id_set = set(docs_ids)
@@ -578,7 +579,6 @@ roadmap_counts = {}
 for title, summary_pattern in (
     ('Merged', r'^- \*\*Merged:\*\* (\d+) upstream PRs'),
     ('In review', r'^- \*\*In review:\*\* (\d+) active/open upstream PRs'),
-    ('Closed without merge', r'^- \*\*Closed without merge:\*\* (\d+)\b'),
 ):
     summaries = re.findall(summary_pattern, roadmap_text, re.M)
     rows = roadmap_section_rows(title)
@@ -611,31 +611,10 @@ merged_urls = pull_request_urls(merged_section)
 in_review_urls = pull_request_urls(in_review_section)
 maintenance_urls = pull_request_urls(maintenance_section)
 
-# A closed row may cite a second PR as the reason it closed (superseded by, or
-# duplicated in, another change), so this section is keyed on the first URL in
-# each row rather than on every URL it mentions.
-closed_section = roadmap_section('Closed without merge')
-closed_rows = roadmap_section_rows('Closed without merge')
-closed_urls = []
-if closed_rows is not None:
-    for row in closed_rows:
-        row_urls = pull_request_urls(row)
-        if not row_urls:
-            errors.append(
-                "docs/roadmap.md: Closed without merge row cites no PR URL"
-            )
-            continue
-        closed_urls.append(row_urls[0])
-    if len(closed_urls) != len(set(closed_urls)):
-        errors.append(
-            "docs/roadmap.md: Closed without merge table repeats a PR URL"
-        )
-
 for title, urls in (
     ('Merged', merged_urls),
     ('In review', in_review_urls),
     ('Reviewer-informed maintenance', maintenance_urls),
-    ('Closed without merge', closed_urls),
 ):
     rows = roadmap_section_rows(title)
     if rows is not None and (
@@ -649,10 +628,6 @@ for left_title, left_urls, right_title, right_urls in (
     ('Merged', merged_urls, 'In review', in_review_urls),
     ('Merged', merged_urls, 'Reviewer-informed maintenance', maintenance_urls),
     ('In review', in_review_urls, 'Reviewer-informed maintenance', maintenance_urls),
-    ('Merged', merged_urls, 'Closed without merge', closed_urls),
-    ('In review', in_review_urls, 'Closed without merge', closed_urls),
-    ('Reviewer-informed maintenance', maintenance_urls,
-     'Closed without merge', closed_urls),
 ):
     overlap = sorted(set(left_urls) & set(right_urls))
     if overlap:
@@ -683,8 +658,11 @@ else:
     readme_merged_urls = pull_request_urls(readme_merged_fixes[0])
     if len(readme_merged_urls) != len(set(readme_merged_urls)):
         errors.append("README.md: Merged upstream fixes table contains duplicate PR URLs")
-    if set(readme_merged_urls) != set(merged_urls):
-        errors.append("README.md: merged PR URL set differs from docs/roadmap.md")
+    # The README shows a few examples; docs/roadmap.md holds the full list.
+    if not readme_merged_urls or not set(readme_merged_urls) <= set(merged_urls):
+        errors.append("README.md: merged PR URLs must be merged entries in docs/roadmap.md")
+    if '](docs/roadmap.md#merged)' not in readme_merged_fixes[0]:
+        errors.append("README.md: Merged upstream fixes must link to docs/roadmap.md#merged")
 
 merged_count = roadmap_counts.get('Merged')
 if merged_count is not None:
@@ -754,21 +732,9 @@ for i in range(1, len(sections), 2):
         if qr_sev and sev not in qr_sev:
             errors.append(f"docs/e2e-test-smells.md: #{pid} under {sev} but Quick Reference says {qr_sev}")
 
-# Check 3: README severity-section placement must agree with QR severity
-readme_sev_specs = [
-    ('P0', 'P0', r'#### P0: Must Fix[^\n]*\n(.+?)(?=\n####|\n###|\Z)'),
-    ('P1', 'P1', r'#### P1: Should Fix[^\n]*\n(.+?)(?=\n####|\n###|\Z)'),
-    ('P2', 'P2', r'#### P2: Nice to Fix[^\n]*\n(.+?)(?=\n####|\n###|\Z)'),
-]
-for sev_name, required, pattern in readme_sev_specs:
-    tm = re.search(pattern, readme_text, re.S)
-    if not tm:
-        errors.append(f"README: missing {sev_name} section")
-        continue
-    for pid in re.findall(r'\|\s*(\d+[a-z]?)\s*\|\s*\*\*', tm.group(1)):
-        qr_sev = qr_severity.get(pid)
-        if qr_sev and required not in qr_sev:
-            errors.append(f"README {sev_name} lists #{pid} but Quick Reference severity is {qr_sev}")
+# Check 3: the README links to the catalog instead of repeating its tables.
+if '](docs/e2e-test-smells.md)' not in readme_text:
+    errors.append('README.md: missing link to docs/e2e-test-smells.md')
 
 # Check 3b: e2e-reviewer/SKILL.md severity-section placement must agree with QR severity
 skill_sev_specs = [
@@ -793,13 +759,13 @@ for sev_name, required, pattern in skill_sev_specs:
 # Check 3c: Quick Reference row count equals 24 and ID set equals Pattern Reference section IDs
 if len(qr_severity) != 24:
     errors.append(
-        f"e2e-reviewer/SKILL.md Quick Reference: expected 24 rows, got {len(qr_severity)}"
+        f"e2e-reviewer/references/pattern-ids.md Quick Reference: expected 24 rows, got {len(qr_severity)}"
     )
 qr_only = qr_ids - section_ids
 section_only = section_ids - qr_ids
 if qr_only:
     errors.append(
-        f"e2e-reviewer/SKILL.md Quick Reference has IDs missing from references/pattern-reference.md sections: {sorted(qr_only)}"
+        f"e2e-reviewer/references/pattern-ids.md Quick Reference has IDs missing from references/pattern-reference.md sections: {sorted(qr_only)}"
     )
 if section_only:
     errors.append(
@@ -1025,7 +991,6 @@ negative_scope_re = re.compile(
     re.I,
 )
 evidence_document_sections = {
-    pathlib.Path("docs/llm-generated-e2e-test-evidence.md"): None,
     pathlib.Path("README.md"): "Further evidence and practice",
 }
 evidence_attribution_re = re.compile(
@@ -1297,11 +1262,11 @@ for verdict in ("CONFIRMED", "FALSE-POSITIVE", "NEEDS-CONTEXT"):
         )
 
 # IV4 — e2e-debugger classifies inline, ships the memo's failure-handling lines
-# unchanged in failure-rules.md, keeps the deterministic flake check, and keeps
+# unchanged in references/failure-rules.md, keeps the deterministic flake check, and keeps
 # the inline repair path when it hands a repair to the official healer.
 import hashlib
 safe_fix = read("skills/e2e-debugger/SKILL.md")
-rules_path = pathlib.Path("skills/e2e-debugger/failure-rules.md")
+rules_path = pathlib.Path("skills/e2e-debugger/references/failure-rules.md")
 # sha256 of the `When a test fails:` lines of test-authoring memo v5.
 SAFE_FIX_RULES_SHA256 = "8bbaa9b4cba7c52f3feee8f5fdda99a43486688b1fed4b04caf35680e48b9721"
 if not rules_path.is_file():
@@ -1326,7 +1291,7 @@ for anchor in (
     "ENV:",
     "Run without asking",
     "Ask first",
-    "`failure-rules.md`",
+    "`references/failure-rules.md`",
     "--repeat-each=3 --retries=0 --workers=1",
     "describe.configure({ retries })` overrides `--retries=0`",
     "--config retries=0",
@@ -1454,6 +1419,11 @@ if not doc_files:
     sys.exit(0)
 
 readme_text = pathlib.Path('README.md').read_text(encoding='utf-8') if pathlib.Path('README.md').exists() else ''
+# docs/README.md is the full index; it counts only while the README links to it.
+index_path = pathlib.Path('docs/README.md')
+index_text = ''
+if '](docs/README.md)' in readme_text and index_path.exists():
+    index_text = index_path.read_text(encoding='utf-8')
 ci_text_parts = []
 for path in all_repo_files:
     if path.as_posix() in excluded_paths:
@@ -1467,10 +1437,13 @@ for doc in doc_files:
     rel = doc.as_posix()
     name = doc.name
     # A doc qualifies if README links to it OR a CI script names it
-    in_readme = rel in readme_text or name in readme_text
+    in_readme = (
+        rel in readme_text or name in readme_text
+        or f"]({doc.relative_to('docs').as_posix()}" in index_text
+    )
     in_ci = rel in ci_text or name in ci_text
     if not (in_readme or in_ci):
-        errors.append(f"{rel}: orphan — not linked from README.md or any scripts/")
+        errors.append(f"{rel}: orphan — not linked from README.md, docs/README.md or any scripts/")
 
 if errors:
     for err in errors:
@@ -1478,9 +1451,9 @@ if errors:
     sys.exit(1)
 PY
   then
-    ok "every docs/ file is linked from README.md or referenced by CI"
+    ok "every docs/ file is linked from README.md or docs/README.md, or referenced by CI"
   else
-    err "orphan doc files found — link from README.md or remove"
+    err "orphan doc files found — link from docs/README.md or remove"
   fi
 else
   err "python3 not available; cannot run docs orphan check"
@@ -1550,8 +1523,16 @@ def installation_guide(path, text, errors):
 
 def check_manual_clone_contract(path, text, errors):
     text = installation_guide(path, text, errors)
+    # The manual clone is pinned to the release tag like the skills CLI ref,
+    # so the linked copies match the pinned scanner.
+    try:
+        import json
+        release = json.loads(pathlib.Path(".claude-plugin/plugin.json").read_text(encoding="utf-8"))["version"]
+    except (OSError, ValueError, KeyError):
+        release = "unknown"
     required = (
-        'git clone https://github.com/voidmatcha/e2e-skills.git '
+        f'git clone --branch v{release} --depth 1 '
+        'https://github.com/voidmatcha/e2e-skills.git '
         '"$HOME/.claude/e2e-skills"',
         'mkdir -p "$HOME/.claude/skills"',
         "for skill in playwright-test-generator e2e-reviewer e2e-debugger; do",
@@ -1566,7 +1547,7 @@ def check_manual_clone_contract(path, text, errors):
         errors.append(
             f"README i18n parity: {path} manual Claude Code clone must expose "
             "three direct per-skill roots, refuse to link over an existing same-named "
-            "skill, and document /skills verification"
+            "skill, document /skills verification, and clone the release tag"
         )
     if "~/.claude/skills/e2e-skills" in text:
         errors.append(
@@ -1582,8 +1563,8 @@ def check_codex_install_and_delegation_contract(path, text, errors):
     # Codex commands; `--all` creates a dot-directory per supported agent, so it
     # is only mentioned with a warning.
     shared_cli = (
-        "npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.10.5 --skill '*' -g -a claude-code   # Claude Code\n"
-        "npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.10.5 --skill '*' -g -a codex         # Codex"
+        "npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.13.0 --skill '*' -g -a claude-code   # Claude Code\n"
+        "npx --yes skills@1.5.21 add voidmatcha/e2e-skills#v3.13.0 --skill '*' -g -a codex         # Codex"
     )
     if text.count(shared_cli) != 1:
         errors.append(
@@ -1628,9 +1609,9 @@ def check_codex_install_and_delegation_contract(path, text, errors):
         "e2e-skills doctor --host",
         "/plugin install e2e-skills@voidmatcha",
         "codex plugin add e2e-skills@voidmatcha",
-        "e2e-skills scan path/to/tests --format text",
     )
-    missing = [token for token in required if token not in text]
+    # The README links to the guide; the setup details live there.
+    missing = [token for token in required if token not in text and token not in guide]
     if scope_phrase not in guide:
         missing.append(scope_phrase)
     if missing:
@@ -1641,20 +1622,6 @@ def check_codex_install_and_delegation_contract(path, text, errors):
                   "Install e2e-skills for my current host"):
         if stale in text or stale in guide:
             errors.append(f"README i18n parity: {path} still documents removed install path {stale!r}")
-
-
-def taxonomy_contract(text):
-    headings = list(re.finditer(r"^#### P([012])\b.*$", text, re.M))
-    pattern_severity = {}
-    duplicates = []
-    for index, heading in enumerate(headings):
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
-        section = text[heading.end():end]
-        for pattern_id in re.findall(r"^\| (3b|\d+) \|", section, re.M):
-            if pattern_id in pattern_severity:
-                duplicates.append(pattern_id)
-            pattern_severity[pattern_id] = f"P{heading.group(1)}"
-    return pattern_severity, duplicates
 
 
 def check_readme_intro_contract(path, text, merged_heading, false_green_heading, errors):
@@ -1697,41 +1664,6 @@ def check_readme_intro_contract(path, text, merged_heading, false_green_heading,
         )
 
 
-scanner_transcript_re = re.compile(
-    r"^```console\n"
-    r"\$ npx --yes --package=@voidmatcha/e2e-skills-scanner@[0-9]+\.[0-9]+\.[0-9]+ e2e-skills scan tests/ --format text\n"
-    r"(.*?)"
-    r"^```$",
-    re.M | re.S,
-)
-
-
-def check_scanner_transcript_contract(path, text, errors):
-    matches = scanner_transcript_re.findall(text)
-    if len(matches) != 1:
-        errors.append(
-            f"README i18n parity: {path} missing or duplicated scanner transcript"
-        )
-        return None
-    transcript = matches[0].strip()
-    required_lines = (
-        "Node source scan (canonical report view)",
-        "[P0][CONFIRMED] #4f Static finding (2 hits)",
-        '"login.spec.ts":5: #4f',
-        '"login.spec.ts":6: #4f',
-        "Summary: 2 total hit(s), 2 P0",
-    )
-    missing_or_duplicated = [
-        line for line in required_lines if transcript.count(line) != 1
-    ]
-    if missing_or_duplicated:
-        errors.append(
-            f"README i18n parity: {path} scanner transcript must preserve "
-            "the current P0 finding and summary output"
-        )
-    return transcript
-
-
 def check_platform_contract(path, text, scope_heading, errors):
     # The section may be a top-level or an install subsection; it runs to the
     # next heading of the same or a higher level.
@@ -1762,27 +1694,12 @@ canonical_commands, canonical_urls = install_contract(canonical)
 if not canonical_commands or not canonical_urls:
     print("README i18n parity: canonical install command/URL contract is empty", file=sys.stderr)
     raise SystemExit(1)
-canonical_patterns, canonical_duplicates = taxonomy_contract(canonical)
-expected_pattern_ids = {
-    "1", "2", "3", "3b", "4", "5", "6", "7", "8", "9", "10", "11",
-    "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23",
-}
-if (
-    set(canonical_patterns) != expected_pattern_ids
-    or canonical_duplicates
-):
-    print(
-        "README i18n parity: canonical taxonomy contract is incomplete or duplicated",
-        file=sys.stderr,
-    )
-    raise SystemExit(1)
-
 errors = []
 intro_contracts = {
     canonical_path: ("Merged upstream fixes", "What a false green looks like"),
     pathlib.Path("README.ko.md"): (
-        "merge된 upstream 수정",
-        "false green의 모습",
+        "upstream에 merge된 테스트 수정 사례",
+        "기능이 고장 나도 통과하는 테스트 사례",
     ),
     pathlib.Path("README.ja.md"): (
         "マージされた upstream 修正",
@@ -1805,11 +1722,6 @@ check_readme_intro_contract(
     *intro_contracts[canonical_path],
     errors,
 )
-canonical_scanner_transcript = check_scanner_transcript_contract(
-    canonical_path,
-    canonical,
-    errors,
-)
 check_platform_contract(
     canonical_path,
     canonical,
@@ -1825,10 +1737,10 @@ contract_re = re.compile(
     re.S,
 )
 contract_hashes = {
-    "README.md": "90eed70abe0d628f2b27f6f611eda3c8cc1f70a2b6885c49de6aa9c176eab657",
-    "README.ko.md": "2314308c0798a7254c6ac1a4a5521faa499318ac6d242bc2335a926b75542865",
-    "README.ja.md": "7a04fa9195473a0206228d03763d6dee40a20762093ea8fd4c4727829dcc7d84",
-    "README.zh-cn.md": "ce975f38284beadf7d0a469664219b19e8e02e2d04e7f7f9da2640c0093c740c"
+    "README.md": "83252aadea80a19584d1883e424b782b93effb148db52057197093c3dda78b50",
+    "README.ko.md": "86e5b71021a986b291e1fd9551867d400b325e17ed8a4a6f87d9778bd2c67db6",
+    "README.ja.md": "d5e97a2c4f782bb64d00ee7e40c0d706a144a0ee78a29ffad63632aba75857bf",
+    "README.zh-cn.md": "b439100770a37b68dad8fd8c6880592ab994e3b2b603cac7eeeb0210c7f83efb"
 }
 contract_tokens = (
     "24",
@@ -1843,12 +1755,7 @@ read_scope_re = re.compile(
     r"^> " + re.escape(read_scope_end),
     re.M | re.S,
 )
-read_scope_hashes = {
-    "README.md": "9209cac05d579471fd256711cef1dbf6f76d65b8b562cf04ca187471a82d100c",
-    "README.ko.md": "f2acdd5b643cf521142015c2ae10a762ec4e43401b09c7bad8b4c7bca7852518",
-    "README.ja.md": "e3ff750d899a3d4d63f3df80c25330b1528e71c297c793ba05ecc22f0aefb55e",
-    "README.zh-cn.md": "845d90bae16c9b33eba5de39b18c20a088c65fd8643cde55f1fa175b59c87c8f",
-}
+read_scope_hash = "9209cac05d579471fd256711cef1dbf6f76d65b8b562cf04ca187471a82d100c"
 
 
 def check_protected_contract(path, text):
@@ -1893,7 +1800,7 @@ def check_scanner_read_scope_contract(path, text):
         )
         return
     digest = hashlib.sha256(contract.encode("utf-8")).hexdigest()
-    if digest != read_scope_hashes[path.name]:
+    if digest != read_scope_hash:
         errors.append(
             f"README i18n parity: {path} protected scanner read-scope contract "
             "changed; review the requested-path/containing-project exception "
@@ -1902,7 +1809,14 @@ def check_scanner_read_scope_contract(path, text):
 
 
 check_protected_contract(canonical_path, canonical)
-check_scanner_read_scope_contract(canonical_path, canonical)
+scanner_guide = pathlib.Path("docs/scanner-cli.md")
+check_scanner_read_scope_contract(scanner_guide, scanner_guide.read_text(encoding="utf-8"))
+# The landing page stays short; details belong in docs/.
+README_MAX_BYTES = 24000
+if len(canonical.encode("utf-8")) > README_MAX_BYTES:
+    errors.append(
+        f"README i18n parity: README.md exceeds {README_MAX_BYTES} bytes; move details to docs/"
+    )
 en_sections = len(re.findall(r"^## ", canonical, re.M))
 en_fences = len(re.findall(r"^```", canonical, re.M))
 for path in translations:
@@ -1915,15 +1829,6 @@ for path in translations:
         errors.append(f"README i18n parity: cannot read {path}: {exc}")
         continue
     check_readme_intro_contract(path, text, *intro_contracts[path], errors)
-    scanner_transcript = check_scanner_transcript_contract(path, text, errors)
-    if (
-        canonical_scanner_transcript is not None
-        and scanner_transcript is not None
-        and scanner_transcript != canonical_scanner_transcript
-    ):
-        errors.append(
-            f"README i18n parity: {path} scanner transcript differs from README.md"
-        )
     check_platform_contract(path, text, scope_headings[path], errors)
     check_manual_clone_contract(path, text, errors)
     check_codex_install_and_delegation_contract(path, text, errors)
@@ -1951,7 +1856,7 @@ for path in translations:
             f"README i18n parity: {path} has {fences} code fences, "
             f"README.md has {en_fences}"
         )
-    if "docs/assets/finding-locator-truthiness.png" not in text:
+    if "docs/assets/false-green-demo.gif" not in text:
         errors.append(f"README i18n parity: {path} missing hero image")
     if 'README.md">English' not in text:
         errors.append(f"README i18n parity: {path} missing language switcher")
@@ -1964,13 +1869,7 @@ for path in translations:
         errors.append(
             f"README i18n parity: {path} canonical repository URLs differ from README.md"
         )
-    patterns, duplicates = taxonomy_contract(text)
-    if patterns != canonical_patterns or duplicates:
-        errors.append(
-            f"README i18n parity: {path} pattern ID/severity contract differs from README.md"
-        )
     check_protected_contract(path, text)
-    check_scanner_read_scope_contract(path, text)
 
 if errors:
     for error in errors:

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Bounded #3 inline .catch callbacks and direct assertion try statements.
 // These are review candidates; broader propagation analysis remains diagnostic.
+import { ASYNC_MATCHERS } from './names.mjs';
 import { createReceivers } from './receivers.mjs';
 import { isWritten, member, objectMutationTarget, unwrap, walk, ts } from './source.mjs';
 import { demoteToReviewHint } from './review-hints.mjs';
@@ -1454,6 +1455,57 @@ export function catchHandlers(bytes, filename, { scope, waitTimeouts } = {}) {
     })(fn.body);
     return !other;
   }
+  // `if (await l.isVisible().catch(() => false)) { await l.click(); }`, or
+  // the same through one const read only by that `if`: the swallowed read
+  // decides only whether an optional control (the same Locator or one inside
+  // it) is clicked. The `if` has no else, its condition is the read alone
+  // and not negated, and every branch statement is a click on that Locator
+  // or a fixed sleep: no exit, assertion, navigation or helper call.
+  const CLICKS = new Set(['click', 'dblclick', 'tap']);
+  const prop = node => {
+    node = unwrap(node);
+    return ts.isPropertyAccessExpression(node) && !node.questionDotToken ? { object: node.expression, name: node.name.text } : null;
+  };
+  const squash = node => node.getText(source).replace(/\s+/g, '');
+  function optionalClick(call) {
+    const read = unwrap(call.expression.expression);
+    const access = ts.isCallExpression(read) && !read.questionDotToken && !read.arguments.length && prop(read.expression);
+    if (access?.name !== 'isVisible' || quietKind(access.object) !== 'locator') return false;
+    const callback = unwrap(call.arguments[0]);
+    if (!(ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) || callback.parameters.length ||
+        unwrap(callback.body).kind !== ts.SyntaxKind.FalseKeyword) return false;
+    let awaited = skipParens(call);
+    if (!ts.isAwaitExpression(awaited.parent)) return false;
+    awaited = skipParens(awaited.parent);
+    let gate = awaited.parent;
+    if (ts.isVariableDeclaration(gate) && gate.initializer === awaited && ts.isIdentifier(gate.name) &&
+        gate.parent.flags & ts.NodeFlags.Const) {
+      const symbol = receivers.checker.getSymbolAtLocation(gate.name), uses = [];
+      walk(source, node => {
+        if (ts.isIdentifier(node) && node !== gate.name && receivers.checker.getSymbolAtLocation(node) === symbol) uses.push(node);
+      });
+      if (uses.length !== 1) return false;
+      awaited = skipParens(uses[0]);
+      gate = awaited.parent;
+    }
+    if (!ts.isIfStatement(gate) || gate.expression !== awaited || gate.elseStatement) return false;
+    const target = squash(unwrap(access.object));
+    const statements = ts.isBlock(gate.thenStatement) ? gate.thenStatement.statements : [gate.thenStatement];
+    let clicks = 0;
+    const ok = statements.every(statement => {
+      if (!ts.isExpressionStatement(statement)) return false;
+      let step = unwrap(statement.expression);
+      if (ts.isAwaitExpression(step)) step = unwrap(step.expression);
+      const action = ts.isCallExpression(step) && !step.questionDotToken && prop(step.expression);
+      if (!action) return false;
+      const receiver = unwrap(action.object), text = squash(receiver);
+      if (action.name === 'waitForTimeout') return quietKind(receiver) === 'page';
+      if (!CLICKS.has(action.name) || !(text === target || text.startsWith(target + '.')) || quietKind(receiver) !== 'locator') return false;
+      clicks++;
+      return true;
+    });
+    return ok && clicks > 0;
+  }
   function outcomeNeutralCatch(call) {
     if (checkingChain(call)) return null;
     const fns = contexts.functions(call);
@@ -1461,6 +1513,7 @@ export function catchHandlers(bytes, filename, { scope, waitTimeouts } = {}) {
     if (fns.some(fn => contexts.routeHandler(fn))) return 'mock-handler';
     const wrapper = fns.length ? contexts.retryWrapper(fns[0]) : null;
     if (wrapper && retryChecked(call, fns[0], wrapper)) return 'retry-wrapper';
+    if (optionalClick(call)) return 'optional-click';
     return null;
   }
   function abruptFinally(block) {
@@ -1561,10 +1614,7 @@ export function catchHandlers(bytes, filename, { scope, waitTimeouts } = {}) {
     return new Set(['unknown']);
   }
   // ---- swallowed assertions and callbacks (try/catch, rejection handlers) ----
-  const ASYNC_MATCHERS = new Set(['toBeVisible', 'toBeHidden', 'toHaveText', 'toContainText', 'toHaveCount', 'toBeEnabled',
-    'toBeDisabled', 'toBeChecked', 'toBeEditable', 'toBeEmpty', 'toHaveValue', 'toHaveValues', 'toHaveAttribute', 'toHaveClass',
-    'toHaveCSS', 'toHaveId', 'toHaveJSProperty', 'toBeAttached', 'toBeFocused', 'toBeInViewport', 'toHaveURL', 'toHaveTitle',
-    'toHaveScreenshot', 'toHaveAccessibleName', 'toHaveAccessibleDescription', 'toHaveRole', 'toMatchAriaSnapshot', 'toContainClass', 'toPass']);
+  const SWALLOWABLE = new Set([...ASYNC_MATCHERS, 'toPass']);
   let cypressFile;
   function chaiGlobal(node) {
     node = unwrap(node);
@@ -1599,7 +1649,7 @@ export function catchHandlers(bytes, filename, { scope, waitTimeouts } = {}) {
     if (!value.complete || value.kind !== 'expect') return false;
     // An unawaited web-first matcher rejects later, outside any try block:
     // 'pending' (still an assertion for .then/.catch/allSettled handlers).
-    if (rejecting || ASYNC_MATCHERS.has(access.name)) {
+    if (rejecting || SWALLOWABLE.has(access.name)) {
       const outer = skipParens(node).parent;
       if (!outer || !ts.isAwaitExpression(outer)) return 'pending';
     }
@@ -1616,7 +1666,8 @@ export function catchHandlers(bytes, filename, { scope, waitTimeouts } = {}) {
       !declaration.dotDotDotToken && !isWritten(source, receivers.checker, symbol));
   }
   // What a try block runs that a swallowing catch would hide: 'assertion',
-  // 'callback' (a helper invoking its function parameter), or null.
+  // 'callback' (a helper invoking its function parameter), 'throw' (its own
+  // throw statement, the hand-written failure), or null.
   function guardedWork(block) {
     const fn = ts.getContainingFunction(block);
     let found = null;
@@ -1624,6 +1675,8 @@ export function catchHandlers(bytes, filename, { scope, waitTimeouts } = {}) {
     (function visit(node) {
       if (found === 'assertion') return;
       if (node !== block && ts.isFunctionLike(node)) return;
+      // A nested try owns the throws inside it.
+      if (ts.isThrowStatement(node) && !found && directThrow(node, block)) found = 'throw';
       if (ts.isCallExpression(node)) {
         if (assertionCall(node) === true) { found = 'assertion'; return; }
         if (fn && parameterCall(node, fn)) {
@@ -1636,6 +1689,15 @@ export function catchHandlers(bytes, filename, { scope, waitTimeouts } = {}) {
     })(block);
     if (found === 'callback' && !callbackAsserts(fn, indices)) return null;
     return found;
+  }
+  // `throw` that leaves this try block: not caught by a nested try, and not in
+  // a loop around the try, where the catch may only drive the next attempt.
+  function directThrow(node, block) {
+    for (let parent = node.parent; parent && parent !== block; parent = parent.parent)
+      if (ts.isTryStatement(parent) || ts.isCatchClause(parent)) return false;
+    for (let parent = block.parent; parent && !ts.isFunctionLike(parent); parent = parent.parent)
+      if (ts.isIterationStatement(parent, false)) return false;
+    return true;
   }
   // Syntactic: a function body that calls `expect(...)`, `expect.soft/poll`,
   // `assert...` or a `.should(...)`; used for callers in other files too.
@@ -1766,7 +1828,8 @@ export function catchHandlers(bytes, filename, { scope, waitTimeouts } = {}) {
       const valued = block => block.statements.some(item => ts.isReturnStatement(item) && item.expression);
       return valued(statement.tryBlock) && valued(clause.block);
     };
-    if (work === 'callback' || work === 'assertion' && (helperOnly || testContext(statement) || importedByTests() && !probe())) {
+    if (work === 'callback' || work === 'assertion' && (helperOnly || testContext(statement) || importedByTests() && !probe()) ||
+        work === 'throw' && testContext(statement)) {
       supported.add(clause); record3(clause, `try-swallows-${work}`); return;
     }
     // `try { await x.waitFor() } catch { return; }` directly in a test body

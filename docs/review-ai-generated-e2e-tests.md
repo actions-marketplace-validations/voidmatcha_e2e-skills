@@ -1,154 +1,69 @@
-# How to Review AI-Generated Playwright and Cypress E2E Tests
+# How to review AI-generated Playwright and Cypress tests
 
-AI-generated E2E tests should be reviewed before merge even when they compile and pass. The key question is not only whether a test is green, but whether it would turn red when the behavior named by the test is broken.
+Ask one question of every test: **would it turn red if the behavior in its title broke?** AI-written tests usually compile, read well and pass on the first run, so a green result tells you little. A test that stays green while the feature is broken is a **false green**.
 
-`e2e-reviewer` provides an independent quality gate for Playwright and Cypress specs written or repaired by people, coding agents, Playwright Test Agents, or Cypress AI Skills. The scanner reports mechanically confirmed findings and unconfirmed candidates; the reviewer checks intent and context before its final semantic verdict. It assigns stable pattern IDs and P0/P1/P2 severity and reports concrete fixes.
+## The five-minute review
 
-## Quick workflow
+1. **Read the title as a promise.** "Logging out ends the session" promises something about the session, not about the page you land on.
+2. **Find the line that proves it.** If the only checks are a message, a URL or a visible button, the promise is unproven.
+3. **Imagine the server says "success" and does nothing.** If the test would still pass, it needs a check of the real result: read the data again, reload from the server, or try the old session or password.
+4. **Look for ways it cannot fail:** an assertion inside an `if`, an empty `catch`, a missing `await`, a check on a Locator object.
+5. **Break it once.** For the flows that matter most, break the feature in a disposable copy and run the test. [Step-by-step guide](do-my-e2e-tests-catch-bugs.md#step-2-break-one-behavior-and-run-the-test).
 
-1. Generate or repair the test with your normal authoring tool.
-2. Review the changed spec, Page Object, fixture, helper, and configuration context with `e2e-reviewer`.
-3. Fix confirmed P0/P1/P2 findings without weakening the test's stated outcome.
-4. Run the project's approved Playwright or Cypress command.
-5. If you explicitly request experimental runtime proof, approve a source-backed fault in a disposable copy and check whether the test fails at the predicted assertion.
+## Example: a logout test that proves nothing about the session
 
-For a Playwright change:
-
-```text
-Review the AI-generated Playwright tests under tests/e2e with e2e-reviewer.
-Check whether each test proves the behavior named in its title, and attribute
-confirmed findings as introduced, worsened, or pre-existing.
-```
-
-For a Cypress change:
-
-```text
-Review the AI-generated Cypress specs under cypress/e2e with e2e-reviewer.
-Check for false-green assertions, swallowed application errors, command-order
-races, and tests whose titles promise behavior that their assertions do not prove.
-```
-
-## Review one false-green test
-
-This Playwright test passes because it checks the `Locator` object rather than the rendered message:
-
-```typescript
-import { expect, test } from '@playwright/test';
-
-test('shows the welcome message', async ({ page }) => {
-  await page.goto('/dashboard');
-  expect(page.getByText('Welcome back')).toBeDefined();
+```ts
+test('logging out ends the session', async ({ page }) => {
+  // ...sign in...
+  await page.getByRole('button', { name: 'Log out' }).click();
+  await expect(page).toHaveURL(/\/login/);
+  await expect(page.getByRole('status')).toHaveText('You are logged out.');
 });
 ```
 
-The deterministic scanner reports the load-bearing line (text-output excerpt):
+This passes even if the server never ends the session, so a copied cookie still opens the account. The stronger test keeps the cookies from before the logout and tries them again:
 
-```console
-$ npx --yes --package=@voidmatcha/e2e-skills-scanner@3.10.5 e2e-skills scan tests/ --format text
-[P0][CONFIRMED] #4f Static finding (1 hit)
-  Pattern: #4 Vacuous / Retry-Weakening Assertions
-  Check: #4f truthiness assertion on a Locator or element object, which always exists
-  "login.spec.ts":5: #4f
-
-AST-origin total: 1 hit(s); retained findings, not ast-grep execution.
-
-Summary: 1 total hit(s), 1 P0, 0 P1/P2 heuristic, 0 LLM-triage, 0 P0 candidate; 1 AST-origin hit(s), canonical retained findings.
+```ts
+const cookies = await page.context().cookies(); // before the logout
+// ...log out as above...
+await page.context().addCookies(cookies);
+const response = await page.goto('/payslip');
+expect(response?.status()).toBe(401); // whatever your app answers without a session
 ```
 
-Replace the object check with a web-first assertion that observes the page:
+The [logout demo](../examples/logout-demo/README.md) is a small app with this bug, the weak test and a stronger one that `e2e-reviewer` suggested.
 
-```diff
-- expect(page.getByText('Welcome back')).toBeDefined();
-+ await expect(page.getByText('Welcome back')).toBeVisible();
-```
+## What to check
 
-The corrected assertion retries until the message becomes visible and fails if the page never renders it. Run the approved project test command after the review. For stronger evidence, explicitly request [experimental runtime proof](../skills/e2e-reviewer/references/runtime-probes.md); ordinary reviews do not offer or run it.
-
-## Read the semantic review result
-
-The scanner reports mechanically confirmed findings and unconfirmed candidates. A semantic review checks intent and context before its final verdict. This excerpt shows a finding followed by the review contract's load-bearing evidence fields:
-
-```markdown
-## [P0] tests/login.spec.ts — #4f Locator object asserted instead of state
-
-### `shows the welcome message`
-- **Issue:** `toBeDefined()` observes the Locator, not rendered text
-- **Attribution (diff mode):** introduced
-- **Fix:** use awaited `toBeVisible()` on the welcome-message Locator
-- **Verification:** V1 recommended; not executed
-
-## Review Scope and Evidence
-- **Mode:** diff mode
-- **Behavior under review:** dashboard welcome message
-- **Diff base/range:** supplied patch
-- **Changed E2E artifacts:** tests/login.spec.ts
-- **Context-only files consulted:** none
-- **Static evidence:** scanner #4f mechanically confirmed finding; semantic review checked the test intent and confirmed the issue
-- **Runtime evidence:** not executed; run the approved Playwright command
-- **Independent verification:** V1 recommended; not executed
-- **Limitations/exclusions:** application runtime unavailable
-```
-
-The complete report starts with the required summary table, lists findings and top priorities next, and ends with the evidence section. The evidence fields separate the mechanical match from the final verdict, attribute the finding, and state what verification remains.
-
-## What to check before merge
-
-| Review question | Failure shape |
+| Ask | Warning sign |
 | --- | --- |
-| Does the primary assertion observe user-visible or system behavior? | A Locator, Chainable, Promise, or handle is asserted instead of its state |
-| Would the assertion fail if the named behavior broke? | The test passes against an evidenced product fault |
-| Did generation or healing weaken an assertion? | A specific outcome becomes existence, visibility, a broad substring, or no assertion |
-| Did the tool suppress an error to get green? | Empty catches, blanket Cypress exception handlers, focused tests, or skips hide failures |
-| Does the test prove the side effect it claims? | Optimistic UI is visible but the request, response, or persisted result is not verified |
-| Does "nothing was stored" come from fresh state? | After a rejected write, absence is asserted on a view the failure never refreshed, so it passes even if the server stored the data |
-| Does the test use the project's real context? | Authentication, fixtures, helpers, or configuration are missing or bypassed |
+| Does it check the result, not only the message? | A toast, a redirect or "Saved" is the last check |
+| Is the expected value independent? | It was copied from what the app shows today |
+| Did a repair weaken the test? | An assertion was removed, loosened, skipped or moved into an `if` |
+| Does it hide errors? | An empty `catch`, or a Cypress `uncaught:exception` handler that ignores everything |
+| Is "nothing was saved" based on fresh data? | It looks at a screen that was never refreshed |
+| Does it test a mock of the feature itself? | The test stubs the request and then checks the stubbed answer |
 
-The full reviewer contract contains [24 stable Playwright and Cypress test-smell patterns](e2e-test-smells.md). Some findings require application context; source-only review must not guess when the relevant behavior cannot be observed.
+The [24 E2E test smells](e2e-test-smells.md) and the [false-green casebook](false-green-casebook.md) show more shapes.
 
-## After Playwright Test Agents
+## After a test-writing or test-healing agent
 
-Playwright documents three built-in agents: planner, generator, and healer. The generator produces executable tests from a Markdown plan, and the healer can repair a failing test into a passing or skipped result. Those outputs remain reviewable test changes.
+A generator writes tests from what it sees on the page, so it can turn a bug into the expected result. A healer's job is to get a failing test green, so check that it fixed the test and not the evidence: compare the old and new assertions, and look for new skips. This applies to [Playwright Test Agents](https://playwright.dev/docs/test-agents), [Cypress AI Skills](https://docs.cypress.io/app/tooling/ai-skills) and general coding agents alike.
 
-Use `e2e-reviewer` after generation or healing to check that:
+## Let an agent do the first pass
 
-- the generated assertions prove the plan's user-visible outcome;
-- a healer did not remove, broaden, skip, or replace the load-bearing assertion;
-- seed tests, fixtures, and authentication still match the target project's conventions;
-- the resulting test can fail for the behavior it claims to protect.
-
-Source: [Playwright Test Agents](https://playwright.dev/docs/test-agents).
-
-## After Cypress AI Skills
-
-Cypress AI Skills can author, review, run, explain, and debug Cypress tests. The official guidance already emphasizes project conventions, missing assertions, brittle selectors, arbitrary waits, and hidden dependencies. `e2e-reviewer` adds a separate cross-framework review pass with stable pattern IDs, PR/diff attribution, false-positive guards, and false-green checks that include blanket `uncaught:exception` suppression.
-
-Use the independent pass after an authoring or repair step, especially when the generated change alters assertions, exception handling, intercept registration, fixtures, or test isolation. The same applies to Cypress Studio's DOM-delta recordings: treat its suggested assertions as review input for this independent pass, not as a final authority, since Studio does not see application code or backend rules.
-
-Sources: [Cypress AI Skills](https://docs.cypress.io/app/tooling/ai-skills), the [Cypress AI Toolkit](https://github.com/cypress-io/ai-toolkit), and [Cypress Studio](https://docs.cypress.io/app/guides/cypress-studio).
-
-## Run the deterministic scanner
-
-Use the [standalone Node scanner](scanner-cli.md) for mechanically confirmed findings and unconfirmed candidates, then review the test intent and surrounding code. Scanning does not execute tests or fault probes.
-
-## Evidence and claim boundary
-
-This project has behavior-backed development evidence and [16 merged upstream fixes](case-studies.md), but it does not claim generalized reviewer accuracy.
-
-- The archived browser fault matrix completed 36/36 cells (12 fault operators x 3 expected outcomes) across Playwright/Cypress fixtures.
-- The exact reviewer benchmark covers 12 proven false-green cases and 12 clean guards.
-- The paired Playwright generation example is a development observation, not a framework-wide accuracy estimate.
-- Current failed, incomplete, and superseded benchmark rounds remain visible in [Benchmarks and Evidence Status](../benchmarks/STATUS.md).
-
-The executable [React optimistic-write example](../examples/react-optimistic-write/README.md) demonstrates why a visible optimistic state does not by itself prove that a request was sent or persisted.
-
-## Start a review
-
-[Install the skills](../README.md#install-the-skills), then ask:
+[Install the skills](installation.md), then ask Claude Code or Codex:
 
 ```text
 Review the AI-generated Playwright tests in tests/e2e with e2e-reviewer.
 ```
 
-See [supported environments](../README.md#supported-environments) for framework scope and [scanner limits](scanner-cli.md) for what static checks can prove.
+For a pull request, name it in the prompt; the review then marks each finding as introduced or pre-existing. It works the same way for Cypress specs.
 
-_External sources were last checked on 2026-09-01; CLI examples pin 3.10.5 and work after publication._
+For shapes that can be found without AI, scan the folder. This is read-only and needs no install (Node.js 22+):
+
+```bash
+npx --yes --package=@voidmatcha/e2e-skills-scanner@3.13.0 e2e-skills scan tests/e2e --format text
+```
+
+On the logout test above, the scan reports no critical (P0) problem, because no single line in it is wrong. Finding that gap takes a reader who compares the title with the checks.

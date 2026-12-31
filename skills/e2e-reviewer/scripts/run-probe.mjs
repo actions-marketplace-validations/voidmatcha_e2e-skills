@@ -5,16 +5,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomBytes } from 'node:crypto';
+import http from 'node:http';
 import { runOwnedCommand, withServices as ownedServices } from './probe-lifecycle.mjs';
 import { validateCypressCommandFailures } from './probe-cypress.mjs';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { spawnSync } from 'node:child_process';
 
 const SELF = fileURLToPath(import.meta.url);
 const EXCLUDED = new Set(['.git','node_modules','reports','playwright-report','test-results','.cache','__pycache__','.parcel-cache']);
 const runtimeFiles = ['run-probe.mjs','probe-lifecycle.mjs','probe-anchor.mjs','probe-cypress.mjs','probe-cypress-node.mjs'];
 const runtimeHashes = () => Object.fromEntries(runtimeFiles.map(name => [name,digest(fs.readFileSync(path.join(path.dirname(SELF),name)))]));
 const ENV_KEYS = ['HOME','PATH','LANG','LC_ALL','USER','LOGNAME','TMPDIR','TEMP','TMP','SystemRoot'];
+export const REACH_CONTROL_MESSAGE = 'e2e-probe reachability control: the selected test ran the faulted code';
+const controlMessage = (nonce, index) => `${REACH_CONTROL_MESSAGE} [${nonce}:${index}]`;
 export const LIMITATION = 'Fresh phase copies are not a sandbox. Trusted commands can access the host and network. Explicit dependency symlinks are read-only by convention, not enforced by this runner.';
 const require = (ok, message) => { if (!ok) throw new Error(message); };
 const digest = data => createHash('sha256').update(data).digest('hex');
@@ -155,6 +159,172 @@ function changedImportSpecifier(ts, before, after, name) {
     ? oldBindings.elements[1].getStart(oldAst) : element.end;
   return before.slice(0,cutStart) + before.slice(cutEnd) === after ? element.name.text : null;
 }
+// Server marker (plan reachability.server_marker) for languages the browser
+// binding cannot reach. Before each edited statement, at its indentation, one
+// self-contained line appends "<nonce>:<edit index>:<time_ns>" to a per-run
+// file in append mode (one write per line, so concurrent workers do not
+// interleave) and ignores write errors, so a marker that cannot write (an
+// unwritable or missing path, as inside a container) never raises into the
+// application. One more line records that the file's code loaded. The time is
+// taken when the line runs, so the executor can test it against the Playwright
+// body window without an arrival race. Python is the evidence path; PHP, Ruby,
+// Go, Java and Kotlin are experimental. Compiled languages need
+// reachability.server_build, which the executor runs in every phase after the
+// source is written and before the native command; without it their channel is
+// unavailable.
+const quoted = text => JSON.stringify(text);
+const single = text => `'${text.replaceAll('\\','\\\\').replaceAll("'","\\'")}'`;
+const SERVER_MARKERS = {
+  '.py':{language:'python',
+    mark:(m,i) => `with __import__("contextlib").suppress(OSError): (lambda _o, _t: (lambda _f: (_o.write(_f, (${quoted(`${m.nonce}:${i}:%d\n`)} % _t.time_ns()).encode()), _o.close(_f)))(_o.open(${quoted(m.path)}, _o.O_WRONLY | _o.O_APPEND | _o.O_CREAT, 0o600)))(__import__("os"), __import__("time"))`,
+    control:message => `raise RuntimeError(${quoted(message)})`},
+  '.php':{language:'php',
+    mark:(m,i) => `@\\file_put_contents(${single(m.path)}, ${single(`${m.nonce}:${i}:`)} . \\sprintf('%d', (int) (\\microtime(true) * 1000000)) . "000\\n", \\FILE_APPEND);`,
+    control:message => `throw new \\RuntimeException(${single(message)});`},
+  '.rb':{language:'ruby',
+    mark:(m,i) => `(::File.open(${single(m.path)}, ::File::WRONLY | ::File::APPEND | ::File::CREAT, 0o600) { |__e2eprobe_f| __e2eprobe_f.syswrite(${single(`${m.nonce}:${i}:`)} + ::Process.clock_gettime(::Process::CLOCK_REALTIME, :nanosecond).to_s + "\\n") } rescue nil)`,
+    control:message => `raise(${single(message)})`},
+  '.go':{language:'go',compiled:true,
+    mark:(m,i) => `func() { if __e2eprobe_f, __e2eprobe_err := __e2eprobe_os.OpenFile(${quoted(m.path)}, __e2eprobe_os.O_WRONLY|__e2eprobe_os.O_APPEND|__e2eprobe_os.O_CREATE, 0o600); __e2eprobe_err == nil { __e2eprobe_f.WriteString(${quoted(`${m.nonce}:${i}:`)} + __e2eprobe_strconv.FormatInt(__e2eprobe_time.Now().UnixNano(), 10) + "\\n"); __e2eprobe_f.Close() } }()`,
+    control:message => `panic(${quoted(message)})`},
+  '.java':{language:'java',compiled:true,
+    mark:(m,i) => `try { java.nio.file.Files.writeString(java.nio.file.Path.of(${quoted(m.path)}), ${quoted(`${m.nonce}:${i}:`)} + (java.lang.System.currentTimeMillis() * 1000000L) + "\\n", java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND, java.nio.file.StandardOpenOption.WRITE); } catch (java.lang.Throwable __e2eprobe_t) { }`,
+    control:message => `if (true) throw new java.lang.RuntimeException(${quoted(message)});`},
+  '.kt':{language:'kotlin',compiled:true,
+    mark:(m,i) => `runCatching { java.io.File(${quoted(m.path).replaceAll('$','\\$')}).appendText(${quoted(`${m.nonce}:${i}:`).replaceAll('$','\\$')} + (java.lang.System.currentTimeMillis() * 1000000L) + "\\n") }`,
+    control:message => `if (true) throw java.lang.RuntimeException(${quoted(message).replaceAll('$','\\$')})`},
+};
+const serverMarkerSpec = name => SERVER_MARKERS[path.extname(name)] ?? null;
+const serverMarkerLanguage = name => serverMarkerSpec(name)?.language ?? null;
+// A compiled language without a build command gets no marker: its running
+// binary would not contain one.
+const serverMarkerUsable = (name, plan) => { const spec = serverMarkerSpec(name); return !!spec && (!spec.compiled || !!plan?.reachability?.server_build); };
+function checked(command, argv, input, label) {
+  const result = spawnSync(command,argv,{input,encoding:'utf8',timeout:30000});
+  require(!result.error,`${command} is required to syntax-check the faulted ${label} file: ` + result.error?.message);
+  require(result.status === 0,`the faulted ${label} file fails its syntax check, so the probe refuses to run it: ` + ((result.stderr || result.stdout).trim().split('\n').filter(Boolean).at(-1) ?? ''));
+  return result.stdout;
+}
+const PYTHON_LOAD_LINE = `import ast, sys
+body = ast.parse(sys.stdin.read(), sys.argv[1]).body
+skip = lambda i, node: (i == 0 and isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)) or (isinstance(node, ast.ImportFrom) and node.module == '__future__')
+print(next((node.lineno for i, node in enumerate(body) if not skip(i, node)), 0))`;
+// Byte offset after the open tag and any declare/namespace statements.
+const PHP_LOAD_OFFSET = `if (!function_exists('token_get_all')) { echo 'no-tokenizer'; exit; }
+$o = 0; $at = null;
+foreach (token_get_all(stream_get_contents(STDIN)) as $t) {
+  $text = is_array($t) ? $t[1] : $t; $id = is_array($t) ? $t[0] : null; $o += strlen($text);
+  if ($at === null) { if ($id === T_OPEN_TAG) { $at = $o; $state = 0; } continue; }
+  if ($state === 1) { if ($text === ';') { $at = $o; $state = 0; } elseif ($text === '{') { $at = $o; break; } continue; }
+  if (in_array($id, [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) continue;
+  if ($id === T_DECLARE || $id === T_NAMESPACE) { $state = 1; continue; }
+  break;
+}
+echo $at === null ? -1 : $at;`;
+const insertAt = (text, offset, line) => text.slice(0,offset) + (offset && text[offset - 1] !== '\n' ? '\n' : '') + line + '\n' + text.slice(offset);
+// Insert the load line where a top-level statement of the language may stand,
+// and check the result where a syntax check needs no project code.
+function loadLine(spec, name, text, load) {
+  switch (spec.language) {
+    case 'python': {
+      const lines = text.split(/(?<=\n)/), at = Number(checked('python3',['-I','-c',PYTHON_LOAD_LINE,name],text,'Python').trim()) - 1;
+      return at < 0 ? insertAt(text,text.length,load) : [...lines.slice(0,at),load + '\n',...lines.slice(at)].join('');
+    }
+    case 'php': {
+      // Some distributions ship tokenizer as a shared extension. Keep -n
+      // even there so preview never loads the project's PHP configuration.
+      const offset = flags => checked('php',['-n',...flags,'-r',PHP_LOAD_OFFSET],text,'PHP').trim();
+      let raw = offset([]);
+      if (raw === 'no-tokenizer') raw = offset(['-d','extension=tokenizer']);
+      require(raw !== 'no-tokenizer','the PHP tokenizer extension is required for server markers');
+      require(/^\d+$/.test(raw),'a PHP server-marker file must start with an open tag');
+      // PHP counts UTF-8 bytes. insertAt slices JavaScript strings in UTF-16.
+      const prefix = Buffer.from(text).toString('utf8',0,Number(raw));
+      require(Buffer.byteLength(prefix) === Number(raw) && text.startsWith(prefix),'invalid PHP token offset');
+      const at = prefix.length;
+      const result = insertAt(text,at,load), dir = fs.mkdtempSync(path.join(os.tmpdir(),'e2e-probe-php-')), file = path.join(dir,'check.php');
+      try { fs.writeFileSync(file,result); checked('php',['-n','-l',file],'','PHP'); } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+      return result;
+    }
+    case 'ruby': {
+      const lead = /^(?:[ \t]*(?:#[^\n]*)?\n)*/.exec(text)[0].length, result = insertAt(text,lead,load);
+      checked('ruby',['-c'],result,'Ruby');
+      return result;
+    }
+    case 'go': {
+      const clause = /^package[ \t]+\w+[^\n]*\n?/m.exec(text);
+      require(clause,'a Go server-marker file needs a package clause');
+      const at = clause.index + clause[0].length;
+      const imported = insertAt(text,at,'import (__e2eprobe_os "os"; __e2eprobe_strconv "strconv"; __e2eprobe_time "time")');
+      const result = imported + (imported.endsWith('\n') ? '' : '\n') + `var _ = func() int { ${load}; return 0 }()\n`;
+      checked('gofmt',['-e'],result,'Go');
+      return result;
+    }
+    case 'java': return insertAt(text,typeBodyOffset(text,'java'),`static { ${load} }`);
+    case 'kotlin': return insertAt(text,typeBodyOffset(text,'kotlin'),`init { ${load} }`);
+  }
+}
+// Offset just inside the body of the first top-level Java class, record or
+// enum, or Kotlin class or object, skipping comments, strings, text blocks and
+// character literals; interfaces are passed over. In an enum the offset
+// follows the ';' that ends the constant list. A Kotlin declaration without a
+// body is dropped when the next top-level declaration starts.
+export function typeBodyOffset(text, language) {
+  const kotlin = language === 'kotlin', kinds = kotlin ? ['class','object'] : ['class','record','enum'];
+  const label = kotlin ? 'a Kotlin class or object body' : 'a Java class, record or enum body';
+  let i = 0, braces = 0, parens = 0, last = '', pending = null, inEnum = false;
+  while (i < text.length) {
+    const c = text[i];
+    if (text.startsWith('//',i)) { const end = text.indexOf('\n',i); i = end < 0 ? text.length : end; continue; }
+    if (text.startsWith('/*',i)) { const end = text.indexOf('*/',i + 2); i = end < 0 ? text.length : end + 2; continue; }
+    if (text.startsWith('"""',i)) { const end = text.indexOf('"""',i + 3); i = end < 0 ? text.length : end + 3; continue; }
+    if (c === '"' || c === "'") { let j = i + 1; while (j < text.length && text[j] !== c && text[j] !== '\n') j += text[j] === '\\' ? 2 : 1; i = j + 1; continue; }
+    const word = /^[A-Za-z_$][\w$]*/.exec(text.slice(i,i + 64))?.[0];
+    if (word && !/[\w$]/.test(text[i - 1] ?? '')) {
+      if (braces === 0 && parens === 0) {
+        const before = text.slice(0,i).trimEnd().at(-1);
+        if (pending && kotlin && ['fun','val','var','class','object','interface','typealias'].includes(word)) pending = null;
+        if (!pending && kinds.includes(word) && before !== '.' && before !== '@') pending = {enum:word === 'enum' || kotlin && last === 'enum'};
+        last = word;
+      }
+      i += word.length; continue;
+    }
+    if (c === '(') parens++;
+    else if (c === ')') parens--;
+    else if (c === '{') { if (braces === 0 && parens === 0 && pending) { if (!pending.enum) return i + 1; inEnum = true; } braces++; }
+    else if (c === '}') { braces--; if (inEnum && braces === 0) require(false,`a ${kotlin ? 'Kotlin enum class' : 'Java enum'} needs a ';' after its constants for the server-marker load line`); }
+    else if (c === ';' && inEnum && braces === 1 && parens === 0) return i + 1;
+    i++;
+  }
+  require(false,`a server-marker file needs ${label} for its load line`);
+}
+function instrumentServer(source, edits, reach, plan) {
+  const name = edits[0].path, spec = serverMarkerSpec(name), original = readText(path.join(source,name)), spans = editSpans(original,edits), replacements = [];
+  const usable = serverMarkerUsable(name,plan);
+  require(!usable || !/__e2eprobe_/.test(original),'a server-marker file must not already use the __e2eprobe_ names the marker declares');
+  for (const {edit,index,start,end} of spans) {
+    reach?.behavioral?.add(index);
+    if (!usable) { replacements[index] = edit.after; continue; }
+    const lineStart = original.lastIndexOf('\n',start - 1) + 1, indent = original.slice(lineStart,start);
+    require(/^[ \t]*$/.test(indent),'a server-marker edit must start at the beginning of a statement line');
+    const lineEnd = original.indexOf('\n',end), rest = original.slice(end,lineEnd < 0 ? original.length : lineEnd);
+    require(edit.before.endsWith('\n') || /^[ \t]*(?:(?:#|\/\/).*)?$/.test(rest),'a server-marker edit must end at the end of a statement line');
+    const lines = [...(reach?.server_marker ? [spec.mark(reach.server_marker,index)] : []),
+      ...(reach?.control && (reach.control_index == null || reach.control_index === index) ? [spec.control(controlMessage(reach.control_nonce,index))] : [])];
+    replacements[index] = lines.map(line => line + '\n' + indent).join('') + edit.after;
+  }
+  const edited = applyEdits(original,spans,replacements);
+  return usable && reach?.server_marker ? loadLine(spec,name,edited,spec.mark(reach.server_marker,'load')) : edited;
+}
+// Behavior faults: JavaScript/TypeScript through the browser binding, other
+// languages through the server marker when the plan asks for it. A language
+// without a marker gets the plain edit and an unavailable channel.
+function instrumentFault(source, edits, reach, plan) {
+  const name = edits[0].path;
+  if (/\.[cm]?[jt]sx?$/.test(name)) return instrumentEdits(source,edits,reach);
+  require(plan?.reachability?.server_marker === true,'browser-binding requires JavaScript/TypeScript source; for a server file in another language set reachability.server_marker');
+  return instrumentServer(source,edits,reach,plan);
+}
 function instrumentEdits(source, edits, reach) {
   const ts = syntaxParser(), name = edits[0].path;
   require(/\.[cm]?[jt]sx?$/.test(name),'browser-binding requires JavaScript/TypeScript source');
@@ -162,7 +332,27 @@ function instrumentEdits(source, edits, reach) {
   const ast = ts.createSourceFile(name,original,ts.ScriptTarget.Latest,true);
   require(!ast.parseDiagnostics.length,'cannot instrument invalid source syntax');
   const global = /\.(?:ts|tsx|mts|cts)$/.test(name) ? '(globalThis as any)' : 'globalThis';
-  const marker = index => `${global}[${JSON.stringify(reach?.binding ?? '__probe_check')}]?.(${JSON.stringify(reach?.token ?? 'preview')},${index})`;
+  const binding = index => `${global}[${JSON.stringify(reach?.binding ?? '__probe_check')}]?.(${JSON.stringify(reach?.token ?? 'preview')},${index})`;
+  // Test-run hit: where the observer binding is absent (the native test's own
+  // page or a Node process), a fire-and-forget POST to the executor's loopback
+  // collector, open only while the native test runs. A blocked request records
+  // nothing, which only weakens the evidence.
+  // Server coverage: a uniquely named empty function called by the marker.
+  // Its V8 call count is the evidence; a missing or renamed function reads as
+  // not reached.
+  const covered = (index, text) => reach?.coverage_prefix ? `((function ${reach.coverage_prefix}_${index}() {})(), ${text})` : text;
+  const call = index => covered(index, reach?.collector ?
+    `${binding(index)} ?? ${global}.fetch?.(${JSON.stringify(reach.collector)},{method:'POST',mode:'no-cors',keepalive:true,body:${JSON.stringify(JSON.stringify({token:reach.token,edit_index:index}))}})?.catch?.(() => {})` :
+    binding(index));
+  // Reachability control: every behavioral marker also throws, so a test that
+  // runs the edited code cannot pass. The import marker only proves module
+  // evaluation and never throws.
+  // The message carries a per-run nonce and the edit index, so only this
+  // throw can make the control count.
+  // control_index, when set, limits the throw to one edit so each control
+  // proves reach for that edit alone. reach.behavioral collects the indices.
+  const marker = (index, behavioral = true) => { if (behavioral) reach?.behavioral?.add(index); return reach?.control && behavioral && (reach.control_index == null || reach.control_index === index) ?
+    `(${call(index)}, (() => { throw new Error(${JSON.stringify(controlMessage(reach.control_nonce,index))}); })())` : call(index); };
   const replacements = [];
   for (const span of spans) {
     const {edit,index,start} = span, trimmed = edit.before.trim();
@@ -210,7 +400,7 @@ function instrumentEdits(source, edits, reach) {
       require(edits.length > 1 && edits.some(other => other !== edit &&
         other.before.includes(removed) && !other.after.includes(removed)),
         'named import removal requires a same-file runtime edit removing its use');
-      replacements[index] = `${edit.after}\n;${marker(index)};`;
+      replacements[index] = `${edit.after}\n;${marker(index,false)};`;
       continue;
     }
     const originalJsx = jsxNode(ts,ast,first,last);
@@ -365,7 +555,7 @@ function command(config) {
 export function prepare(plan, patchText = null, effectiveEnvironment = environment()) {
   keys(effectiveEnvironment,ENV_KEYS);
   require(Object.values(effectiveEnvironment).every(v => typeof v === 'string' && !v.includes('\0')), 'invalid captured environment');
-  keys(plan,['version','source','test_selector','test_paths','mode','promise','edits','test','observer','report','expected_failure','dependency_dirs','playwright','reachability','mutable_runtime_files','cypress_command_evidence'],['version','source','test_selector','test_paths','mode','promise','edits','test','report','expected_failure']);
+  keys(plan,['version','source','test_selector','test_paths','mode','promise','edits','test','observer','report','expected_failure','dependency_dirs','playwright','reachability','mutable_runtime_files','cypress_command_evidence','confirm_detection'],['version','source','test_selector','test_paths','mode','promise','edits','test','report','expected_failure']);
   require(plan.version === 1,'manifest version must be 1'); require(['behavior-fault','assertion-mutation'].includes(plan.mode),'unknown mode');
   const source = absolute(plan.source), files = tree(source);
   require(typeof plan.test_selector === 'string' && plan.test_selector,'test_selector required');
@@ -395,11 +585,30 @@ export function prepare(plan, patchText = null, effectiveEnvironment = environme
   require(plan.mode !== 'behavior-fault' || plan.observer != null,'V3 observer required');
   if (plan.mode === 'behavior-fault') {
     require(object(plan.reachability),'V3 requires reachability: {kind:"browser-binding",edit_path:"relative/source"}; attachReachability(page) before observer navigation; source comments are not runtime proof');
-    keys(plan.reachability,['kind','edit_path'],['kind','edit_path']);
+    keys(plan.reachability,['kind','edit_path','test_run_marker','server_coverage','server_marker','server_build'],['kind','edit_path']);
+    // test_run_marker: false keeps the injected code free of the loopback
+    // fetch (a CSP connect-src, a console-error guard or a catch-all route mock
+    // can break on it); survival then needs the attributable throwing control.
+    require(plan.reachability.test_run_marker === undefined || typeof plan.reachability.test_run_marker === 'boolean','reachability.test_run_marker must be a boolean');
+    // server_coverage: true measures, with V8 precise coverage over the
+    // inspector, whether Node services started through withServices() ran
+    // each edit during the native command.
+    require(plan.reachability.server_coverage === undefined || typeof plan.reachability.server_coverage === 'boolean','reachability.server_coverage must be a boolean');
     require(plan.reachability.kind === 'browser-binding' && plan.reachability.edit_path === editPath,
       'reachability must name the edited source file: {kind:"browser-binding",edit_path:"relative/file"}; attachReachability(page) before navigation');
-    instrumentEdits(source,plan.edits,null);
+    require(plan.reachability.server_marker === undefined || typeof plan.reachability.server_marker === 'boolean','reachability.server_marker must be a boolean');
+    // server_build rebuilds a compiled service from the phase's source after
+    // approval, in every phase, before the native command; never in preview.
+    const build = plan.reachability.server_build;
+    if (build !== undefined) {
+      require(plan.reachability.server_marker === true && build && typeof build === 'object' && !Array.isArray(build),'reachability.server_build needs server_marker and must be {argv,timeout_seconds}');
+      keys(build,['argv','timeout_seconds'],['argv']);
+      require(Array.isArray(build.argv) && build.argv.length > 0 && build.argv.every(arg => typeof arg === 'string' && arg),'reachability.server_build.argv must be a non-empty list of strings');
+      require(build.timeout_seconds === undefined || Number.isInteger(build.timeout_seconds) && build.timeout_seconds >= 1 && build.timeout_seconds <= 900,'reachability.server_build.timeout_seconds must be 1..900');
+    }
+    instrumentFault(source,plan.edits,plan.reachability.server_marker ? {server_marker:{nonce:'0',path:os.devNull}} : null,plan);
   }
+  require(plan.confirm_detection === undefined || typeof plan.confirm_detection === 'boolean','confirm_detection must be a boolean');
   const mutable = plan.mutable_runtime_files ?? [];
   require(Array.isArray(mutable) && new Set(mutable).size === mutable.length,'mutable_runtime_files must be a unique list of exact data-file paths');
   const protectedPaths = new Set([...tests,...seen,plan.promise.path,plan.test.source.path,plan.observer?.source.path,plan.playwright?.config]);
@@ -412,14 +621,17 @@ export function prepare(plan, patchText = null, effectiveEnvironment = environme
   }
   if (plan.playwright) {
     const selection = plan.playwright;
-    keys(selection,['cli','file','line','full_title','project','config'],['cli','file']);
+    keys(selection,['cli','cwd','file','line','full_title','project','config'],['cli','file']);
     require(plan.report.format === 'playwright-json','playwright selection requires playwright-json report');
     require(tests.has(relative(selection.file)),'playwright.file must be in test_paths');
     require((Number.isInteger(selection.line) && selection.line > 0 && selection.full_title === undefined) ||
       (selection.line === undefined && typeof selection.full_title === 'string' && selection.full_title.length > 0),
       'select one declaration with playwright.file + line, or file + exact full_title; do not supply a leaf-title grep');
-    require(typeof selection.cli === 'string' && selection.cli.startsWith('node_modules/') && !selection.cli.includes('\\') && selection.cli.split('/').every(p => p && p !== '.' && p !== '..'),
-      'playwright.cli must name the existing project-relative node_modules/@playwright/test/cli.js (no download)');
+    // Monorepos (pnpm workspaces) may install Playwright in a package folder: tests/node_modules/...
+    require(typeof selection.cli === 'string' && selection.cli.split('/').includes('node_modules') && !selection.cli.includes('\\') && selection.cli.split('/').every(p => p && p !== '.' && p !== '..'),
+      'playwright.cli must name the existing project-relative .../node_modules/@playwright/test/cli.js (no download)');
+    if (selection.cwd !== undefined) require(typeof selection.cwd === 'string' && selection.cwd.length > 0 && !selection.cwd.includes('\\') && selection.cwd.split('/').every(p => p && p !== '.' && p !== '..'),
+      'playwright.cwd must be a project-relative folder, e.g. "tests" for a workspace package');
     if (selection.config !== undefined) require(Object.hasOwn(files,relative(selection.config)),'playwright.config must be an included configuration file');
     if (selection.project !== undefined) require(typeof selection.project === 'string' && selection.project,'playwright.project must be a project name');
   }
@@ -539,27 +751,52 @@ export async function runPlaywright() {
   require(process.env.E2E_PROBE_PLAYWRIGHT,'runPlaywright() requires an executor phase with a playwright selection in the plan');
   const {selection,project,phase,report,out} = JSON.parse(process.env.E2E_PROBE_PLAYWRIGHT);
   require(process.cwd() === project,'runPlaywright() must run from the phase project');
+  const cwd = selection.cwd ? path.join(project,selection.cwd) : project;
+  require(exists(cwd) && fs.statSync(cwd).isDirectory() && inside(cwd,project),'playwright.cwd must name an existing folder in the phase project');
+  require(exists(path.join(project,selection.cli)),'playwright.cli not found in the phase project: ' + selection.cli + '; link the folder that holds it with dependency_dirs');
   const args = [process.execPath,path.join(project,selection.cli),'test',regexLiteral(selection.file) + (selection.line ? ':' + selection.line : ''),
-    '--workers=1','--retries=0','--repeat-each=1','--reporter=json','--no-deps'];
+    '--workers=1','--retries=0','--repeat-each=1','--reporter=json','--no-deps','--max-failures=0'];
   if (selection.project) args.push('--project=' + selection.project);
-  if (selection.config) args.push('--config=' + selection.config);
+  if (selection.config) args.push('--config=' + path.join(project,selection.config));
   if (selection.full_title) args.push('--grep=^' + regexLiteral(selection.full_title) + '$');
   const listDir = path.join(out,'native-selection'), runDir = path.join(out,'native-run');
   fs.mkdirSync(listDir); fs.mkdirSync(runDir);
   const listReport = path.join(listDir,'report.json');
   async function invoke(argv, filename, folder) {
-    return runCommand({argv,_selector:process.env.E2E_PROBE_SELECTOR,_environment:{...process.env,PLAYWRIGHT_JSON_OUTPUT_NAME:filename},_inheritGroup:true,timeout_seconds:300},project,phase,filename,folder);
+    return runCommand({argv,_selector:process.env.E2E_PROBE_SELECTOR,_environment:{...process.env,PLAYWRIGHT_JSON_OUTPUT_NAME:filename},_inheritGroup:true,timeout_seconds:300},cwd,phase,filename,folder);
   }
   const listed = await invoke([...args,'--list'],listReport,listDir);
   require(exists(listReport),'Playwright --list produced no report; inspect native-selection stdout/stderr and fix the setup in a fresh approved plan');
   const identity = selectedTest(JSON.parse(readText(listReport)),selection,project);
   require(listed.exit_code === 0,'Playwright --list failed; inspect native-selection stdout/stderr and fix the setup in a fresh approved plan');
-  const ran = await invoke(args,report,runDir);
+  // The real run (not --list) also loads this file as a reporter that records
+  // when the selected test body ran, so setup-time hits can be excluded.
+  const runArgs = SELF.includes(',') ? args : args.map(arg => arg === '--reporter=json' ? '--reporter=json,' + SELF : arg);
+  const ran = await invoke(runArgs,report,runDir);
   require(exists(report),'Playwright native report missing; inspect native-run stdout/stderr');
   const actual = selectedTest(JSON.parse(readText(report)),selection,project);
   require(canonical(actual) === canonical(identity),'Playwright executed selection differs from --list; do not classify this probe');
-  writeJson(path.join(out,'native-selection.json'),{selected:identity,argv:args,exit_code:ran.exit_code,report_sha256:digest(fs.readFileSync(report))});
+  writeJson(path.join(out,'native-selection.json'),{selected:identity,argv:runArgs,exit_code:ran.exit_code,report_sha256:digest(fs.readFileSync(report))});
   return ran.exit_code ?? 2;
+}
+// Playwright reporter, loaded only by runPlaywright()'s real run. Top-level
+// "Before Hooks" and "After Hooks" steps bracket the test body (fixtures,
+// beforeEach and afterEach are nested inside them), so the body window runs
+// from the end of the first to the start of the second. Without both steps
+// there is no window and test-run hits stay supplementary.
+export default class TestWindowReporter {
+  constructor() { this.tests = []; }
+  printsToStdio() { return false; }
+  onTestEnd(test, result) {
+    const top = result.steps ?? [], before = top.find(step => step.title === 'Before Hooks'), after = top.find(step => step.title === 'After Hooks');
+    const time = value => value instanceof Date ? value.getTime() : new Date(value).getTime();
+    this.tests.push({file:test.location?.file ?? null,line:test.location?.line ?? null,title:test.title,status:result.status,
+      start:before ? time(before.startTime) + before.duration : null,end:after ? time(after.startTime) : null});
+  }
+  onEnd() {
+    const config = process.env.E2E_PROBE_PLAYWRIGHT ? JSON.parse(process.env.E2E_PROBE_PLAYWRIGHT) : null;
+    if (config?.out) fs.writeFileSync(path.join(config.out,'test-window.json'),JSON.stringify({tests:this.tests}));
+  }
 }
 export async function attachReachability(page) {
   require(process.env.E2E_PROBE_REACHABILITY,'attachReachability(page) requires an executor behavior-fault phase');
@@ -577,6 +814,78 @@ export async function fetchJson(url, options) {
   require(response.ok,`HTTP ${response.status} from ${url}; fetchJson uses Node fetch, whose ok is a boolean`);
   return response.json();
 }
+// Connects to each inspector a service printed, starts V8 precise call-count
+// coverage and resets it once every service is ready, then samples it every
+// SAMPLE_MS while the callback runs. A sample's counts executed after the
+// previous sample was requested and before this one was answered, so each
+// interval carries the wall-clock span [previous send, this receipt]; the
+// executor counts an interval as test-body reach only when that whole span
+// lies inside the reporter's body window. Debugger.scriptParsed (with source
+// maps for transpiled or bundled code) tells whether the edited file loaded at
+// all. Coverage is supplementary: a failure here is recorded and never
+// changes the callback's own result.
+const SAMPLE_MS = 100, delay = ms => new Promise(resolve => setTimeout(resolve,ms));
+function sourceMapSources(script) {
+  try {
+    const ref = script.sourceMapURL;
+    if (!ref) return [];
+    let text;
+    if (ref.startsWith('data:')) { const comma = ref.indexOf(','); const body = ref.slice(comma + 1); text = /;base64/.test(ref.slice(0,comma)) ? Buffer.from(body,'base64').toString('utf8') : decodeURIComponent(body); }
+    else { const url = new URL(ref,script.url); if (url.protocol !== 'file:') return []; const filename = fileURLToPath(url); if (!exists(filename) || fs.statSync(filename).size > 64 * 1024 * 1024) return []; text = fs.readFileSync(filename,'utf8'); }
+    const map = JSON.parse(text), base = new URL(map.sourceRoot ? map.sourceRoot.replace(/\/?$/,'/') : './',ref.startsWith('data:') ? script.url : new URL(ref,script.url));
+    return (map.sources ?? []).map(source => { try { const url = new URL(source,base); return url.protocol === 'file:' ? fileURLToPath(url) : null; } catch { return null; } }).filter(Boolean);
+  } catch { return []; }
+}
+async function withCoverage(coverage, logs, callback) {
+  const sessions = [], errors = [], uncaptured = [], intervals = [], totals = {};
+  function connect(url) {
+    return new Promise((resolve, reject) => {
+      const socket = new WebSocket(url), pending = new Map(), scripts = []; let id = 0;
+      const timer = setTimeout(() => { socket.close(); reject(Error('inspector connect timeout')); },5000);
+      socket.onerror = () => { clearTimeout(timer); reject(Error('inspector connection failed')); };
+      socket.onmessage = event => {
+        const message = JSON.parse(event.data);
+        if (message.method === 'Debugger.scriptParsed') { const {url:scriptUrl,sourceMapURL} = message.params; if (scriptUrl && !scriptUrl.startsWith('node:')) scripts.push({url:scriptUrl,sourceMapURL}); return; }
+        if (message.id && pending.has(message.id)) { pending.get(message.id)(message); pending.delete(message.id); }
+      };
+      socket.onopen = () => { clearTimeout(timer); resolve({url,socket,scripts,send:(method,params = {}) => new Promise((done,fail) => {
+        const key = ++id, wait = setTimeout(() => { pending.delete(key); fail(Error(method + ' timeout')); },30000);
+        pending.set(key,message => { clearTimeout(wait); message.error ? fail(Error(method + ': ' + message.error.message)) : done(message.result); });
+        socket.send(JSON.stringify({id:key,method,params}));
+      })}); };
+    });
+  }
+  const markers = result => { const counts = {}; for (const script of result.result) for (const fn of script.functions) if (fn.functionName.startsWith(coverage.prefix + '_')) counts[fn.functionName] = (counts[fn.functionName] ?? 0) + (fn.ranges[0]?.count ?? 0); return counts; };
+  for (const [index,log] of logs.entries()) {
+    if (!log) { uncaptured.push(index); continue; }
+    for (const [,url] of fs.readFileSync(log,'utf8').matchAll(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[\w-]+)/g)) {
+      try { const session = await connect(url); await session.send('Debugger.enable'); await session.send('Profiler.enable'); await session.send('Profiler.startPreciseCoverage',{callCount:true,detailed:false}); sessions.push({...session,service:index}); }
+      catch (error) { errors.push(error.message); }
+    }
+  }
+  // One sample over every session; the first one only resets the counters.
+  let previous = null, sampling = Promise.resolve(), stopped = false;
+  async function sample() {
+    const sent = Date.now(), results = await Promise.all(sessions.map(session => session.send('Profiler.takePreciseCoverage').then(markers,error => { errors.push(error.message); return null; })));
+    const received = Date.now(), counts = {};
+    for (const result of results) for (const [name,count] of Object.entries(result ?? {})) counts[name] = (counts[name] ?? 0) + count;
+    if (previous && results.some(result => result === null)) intervals.push({from:previous.sent,to:received,counts:null});
+    else if (previous && Object.values(counts).some(count => count > 0)) { intervals.push({from:previous.sent,to:received,counts}); for (const [name,count] of Object.entries(counts)) totals[name] = (totals[name] ?? 0) + count; }
+    previous = {sent,received};
+  }
+  if (sessions.length) { await sample(); sampling = (async () => { while (!stopped) { await delay(SAMPLE_MS); if (!stopped) await sample(); } })(); }
+  try { return await callback(); }
+  finally {
+    stopped = true; await sampling.catch(error => errors.push(error.message));
+    if (sessions.length) await sample().catch(error => errors.push(error.message));
+    const editFile = coverage.edit_file, loaded = sessions.some(session => session.scripts.some(script => {
+      try { if (script.url.startsWith('file:') && fileURLToPath(script.url) === editFile) return true; } catch {}
+      return sourceMapSources(script).includes(editFile);
+    }));
+    for (const session of sessions) session.socket.close();
+    writeJson(path.join(coverage.dir,'coverage-' + randomBytes(8).toString('hex') + '.json'),{sessions:sessions.map(({url,service}) => ({service,port:Number(new URL(url).port)})),uncaptured,errors,edit_file_loaded:loaded,sample_ms:SAMPLE_MS,counts:totals,intervals});
+  }
+}
 export async function withServices(configs, callback) {
   require(process.env.E2E_PROBE_SERVICES_DIR,'withServices() requires an approved executor command');
   const out = process.env.E2E_PROBE_SERVICES_DIR;
@@ -585,6 +894,7 @@ export async function withServices(configs, callback) {
   const descriptors = new Map();
   // A wrapper that exits before finally cannot claim detached services stopped.
   writeJson(receiptPath,{status:'STARTED',services:[]});
+  let stage = 'validation';
   try {
     require(Array.isArray(configs),'service configs must be an array');
     const defaults = configs.map(config => {
@@ -608,9 +918,31 @@ export async function withServices(configs, callback) {
       if (!descriptors.has(filename)) descriptors.set(filename,fs.openSync(filename,'wx',0o600));
       config[key] = descriptors.get(filename);
     }
-    const result = await ownedServices(defaults,callback);
+    // Server coverage (plan reachability.server_coverage, fault phase only):
+    // every Node process a service starts opens a loopback inspector on a
+    // random port; uncaptured stderr goes to a file so its URL can be read.
+    const coverage = process.env.E2E_PROBE_COVERAGE ? JSON.parse(process.env.E2E_PROBE_COVERAGE) : null;
+    const coverageLogs = [];
+    if (coverage) {
+      fs.mkdirSync(coverage.dir,{recursive:true}); noSymlinks(coverage.dir);
+      for (const [index,config] of defaults.entries()) {
+        config.env = {...config.env,NODE_OPTIONS:[config.env?.NODE_OPTIONS,'--inspect=127.0.0.1:0'].filter(Boolean).join(' ')};
+        if (config.stderr === undefined || config.stderr === 'ignore') {
+          const filename = path.join(coverage.dir,`service-${index}-${randomBytes(6).toString('hex')}.stderr`);
+          descriptors.set(filename,fs.openSync(filename,'wx',0o600)); config.stderr = descriptors.get(filename);
+        }
+        coverageLogs.push([...descriptors.entries()].find(([,fd]) => fd === config.stderr)?.[0] ?? null);
+      }
+    }
+    stage = 'services';
+    const result = await ownedServices(defaults,coverage ? receipts => withCoverage(coverage,coverageLogs,() => callback(receipts)) : callback);
     writeJson(receiptPath,{status:'COMPLETE',services:result.services}); return result.value;
-  } catch (error) { writeJson(receiptPath,{status:'INCOMPLETE',error:error.message,services:error.serviceReceipts ?? []}); throw error; }
+  } catch (error) {
+    // A rejected configuration started nothing, so there is nothing to clean up.
+    // The lifecycle marks errors thrown before any service process started.
+    if (stage === 'services' && error.preSpawn === true) stage = 'validation';
+    writeJson(receiptPath,{status:'INCOMPLETE',stage,error:error.message,services:stage === 'validation' ? [] : error.serviceReceipts ?? []}); throw error;
+  }
   finally { for (const fd of descriptors.values()) fs.closeSync(fd); }
 }
 export async function runCommand(config,project,phase,report,out) {
@@ -640,8 +972,10 @@ export async function runCommand(config,project,phase,report,out) {
       // callback can still have a final receipt proving every service stopped.
       require(receipt.services.every(item => ['COMPLETE','INCOMPLETE'].includes(item.status) &&
         Array.isArray(item.services) && item.services.every(service => service?.cleanup?.complete === true) &&
-        (item.status === 'COMPLETE' || (typeof item.error === 'string' && item.error.length > 0 && item.services.length > 0))),
+        (item.status === 'COMPLETE' || (typeof item.error === 'string' && item.error.length > 0 && (item.services.length > 0 || item.stage === 'validation')))),
         'service cleanup is unverified; inspect command services receipts');
+      const rejected = receipt.services.find(item => item.status === 'INCOMPLETE' && item.stage === 'validation');
+      require(!rejected,'service configuration rejected before any service started: ' + rejected?.error);
       const failedService = receipt.services.find(item => item.status === 'INCOMPLETE');
       require(!failedService,'service startup or callback failed: ' + failedService?.error);
     }
@@ -649,7 +983,31 @@ export async function runCommand(config,project,phase,report,out) {
   finally { fs.closeSync(stdout); fs.closeSync(stderr); writeJson(path.join(out,'command.json'),receipt); }
   return receipt;
 }
+// The fault counts as reached when the observer's binding saw every edit or
+// the selected test's own run posted a hit for every edit (browser or server).
+// Unbounded or server-origin hits still show the fault ran somewhere in the
+// run, so the verdict path continues; survival needs more (see the control).
+const faultReached = item => item.observer?.fault_reached === true || item.test_reachability?.complete === true || item.test_reachability?.seen_complete === true || item.server_coverage?.complete === true || item.server_marker?.complete === true;
 function writeJson(filename,value) { fs.writeFileSync(filename,JSON.stringify(value,null,2) + '\n'); }
+function checkObservation(project, entry) {
+  const filename = path.join(project,relative(entry.path));
+  noSymlinks(filename);
+  require(exists(filename) && fs.statSync(filename).isFile() &&
+    digest(fs.readFileSync(filename)) === entry.sha256,'observer evidence missing or hash mismatch');
+}
+
+// Later commands can reuse an artifact path, even across the two halves of a patch run.
+function recheckObservations(phases) {
+  for (const [name, {observer}] of Object.entries(phases)) {
+    if (!observer) continue;
+    try {
+      for (const entry of observer.evidence) checkObservation(observer.project,entry);
+    } catch (e) {
+      throw new Error(name + ' observer evidence failed final verification: ' + e.message);
+    }
+  }
+}
+
 export async function execute(plan,prepared,output) {
   const {source,patch,patchHash} = prepared;
   if (!patch) return executePhases(plan,prepared,output);
@@ -657,57 +1015,212 @@ export async function execute(plan,prepared,output) {
   const original = await executePhases(plan,prepared,originalOutput);
   writeJson(path.join(originalOutput,'result.json'),original);
   const patchEvidence = {test_patch_sha256:patchHash,original_probe:original};
-  const consistentObservations = result => result.evidence_complete && ['normal','restored'].every(p => result.phases[p].observer.promised_effect && !result.phases[p].observer.fault_reached) && result.phases.fault.observer.fault_reached && !result.phases.fault.observer.promised_effect;
-  if (original.verdict !== 'SURVIVED' || !consistentObservations(original)) return {...original,...patchEvidence,verdict:'CANNOT_VERIFY',error:'original probe must freshly SURVIVE with consistent observations before testing a fix',behavior_proof:false};
+  const consistentObservations = result => result.evidence_complete && ['normal','restored'].every(p => result.phases[p].observer.promised_effect && !result.phases[p].observer.fault_reached) && faultReached(result.phases.fault) && !result.phases.fault.observer.promised_effect;
+  if (original.verdict !== 'SURVIVED' || !consistentObservations(original)) return {...original,...patchEvidence,verdict:'CANNOT_VERIFY',error:original.error ?? 'original probe must freshly SURVIVE with consistent observations before testing a fix',behavior_proof:false};
   const result = await executePhases({...plan,expected_failure:patch.expected_failure},prepared,output,patch.edits);
+  try { recheckObservations(original.phases); }
+  catch (e) {
+    const invalid = {verdict:'CANNOT_VERIFY',evidence_complete:false,behavior_proof:false,error:e.message};
+    return {...result,...patchEvidence,...invalid,original_probe:{...original,...invalid},probe_verdict:result.verdict};
+  }
   const probeVerdict = result.verdict;
   if (!consistentObservations(result)) { result.verdict = 'CANNOT_VERIFY'; result.behavior_proof = false; result.error ??= 'loop observations must consistently establish the same fault and promise'; }
   else if (probeVerdict === 'DETECTED') result.verdict = 'FIX_VERIFIED';
   else if (probeVerdict === 'SURVIVED') result.verdict = 'FIX_NOT_DETECTING';
   else if (result.evidence_complete && ['normal','restored'].some(p => result.phases[p].native === 'failed') &&
       ['normal','restored'].every(p => result.phases[p].observer.promised_effect && !result.phases[p].observer.fault_reached) &&
-      result.phases.fault.observer.fault_reached && !result.phases.fault.observer.promised_effect) result.verdict = 'FIX_BREAKS_NORMAL';
+      faultReached(result.phases.fault) && !result.phases.fault.observer.promised_effect) result.verdict = 'FIX_BREAKS_NORMAL';
   return {...result,...patchEvidence,probe_verdict:probeVerdict};
 }
+// Loopback collector for test-run hits. Accepts only small POSTs carrying the
+// phase token; anything else is ignored.
+async function startCollector(token, artifact) {
+  const server = http.createServer((request, response) => {
+    let body = '', size = 0;
+    request.on('data', chunk => { size += chunk.length; if (size <= 1024) body += chunk; });
+    request.on('end', () => {
+      try {
+        const hit = JSON.parse(body);
+        if (request.method === 'POST' && size <= 1024 && hit.token === token && Number.isInteger(hit.edit_index)) fs.appendFileSync(artifact,JSON.stringify({edit_index:hit.edit_index,t:Date.now(),origin:request.headers.origin ?? null}) + '\n');
+      } catch {}
+      response.writeHead(204,{'access-control-allow-origin':'*'}); response.end();
+    });
+  });
+  await new Promise((resolve, reject) => { server.once('error',reject); server.listen(0,'127.0.0.1',resolve); });
+  return {url:`http://127.0.0.1:${server.address().port}/hit`, close:() => new Promise(resolve => { server.closeAllConnections?.(); server.close(() => resolve()); })};
+}
 async function executePhases(plan,{source,files,deps,effectiveEnvironment = environment()},output,testEdits = []) {
-  const phases = {}, phaseErrors = new Map(); let error = null, afterDigest = null; const beforeDigest = digest(canonical(files));
+  const phases = {}, phaseErrors = new Map(); let error = null, afterDigest = null, reachControl = null; const beforeDigest = digest(canonical(files));
+  function phaseCopy(phase) {
+    const folder = path.join(output,phase), project = path.join(folder,'project'); fs.mkdirSync(project,{recursive:true});
+    for (const [name,info] of Object.entries(files)) { const dest = path.join(project,name); fs.mkdirSync(path.dirname(dest),{recursive:true}); const data = fs.readFileSync(path.join(source,name)); require(digest(data) === info.sha256,'source changed during copy'); fs.writeFileSync(dest,data); fs.chmodSync(dest,info.mode); }
+    for (const [name,target] of deps) { const dest = path.join(project,name); fs.mkdirSync(path.dirname(dest),{recursive:true}); fs.symlinkSync(target,dest,'dir'); }
+    const expected = Object.fromEntries(Object.entries(files).filter(([name]) => !(plan.mutable_runtime_files ?? []).includes(name)).map(([name,info]) => [name,info.sha256]));
+    for (const edit of testEdits) { const dest = path.join(project,edit.path); fs.writeFileSync(dest,replaceOnce(fs.readFileSync(dest),edit)); expected[edit.path] = digest(fs.readFileSync(dest)); }
+    return {folder,project,expected};
+  }
+  const newReach = (phase, project, extra = {}) => ({binding:'__e2e_probe_' + randomBytes(12).toString('hex'),token:randomBytes(24).toString('hex'),path:plan.reachability.edit_path,edit_count:plan.edits.length,phase,project,...extra});
+  // Every native run (normal, fault, restored, reach-control-<i>, fault-confirm)
+  // goes through this one path: the same report, exit-code, Cypress command
+  // sidecar and Playwright selection-receipt checks. The collector, when used,
+  // is closed in a finally that covers instrumentation and file preparation.
+  async function runNative({phase, folder, project, expected, phaseEnvironment, writeChange, collect, nativeEnvironment = {}}) {
+    let collector = null, native;
+    const tag = ['normal','fault','restored'].includes(phase) ? '' : phase + ' ';
+    const report = path.join(project,plan.report.path);
+    try {
+      if (collect && plan.reachability?.test_run_marker !== false) { collector = await startCollector(collect.token,path.join(folder,'test-reachability.jsonl')); collect.collector = collector.url; }
+      if (writeChange) { const dest = writeChange(collect); expected[dest] = digest(fs.readFileSync(path.join(project,dest))); }
+      fs.mkdirSync(path.dirname(report),{recursive:true}); const testDir = path.join(folder,'test'); fs.mkdirSync(testDir);
+      if (plan.mode === 'behavior-fault' && plan.reachability?.server_build) {
+        const buildDir = path.join(folder,'build'); fs.mkdirSync(buildDir);
+        const built = await runCommand({...plan.reachability.server_build,timeout_seconds:plan.reachability.server_build.timeout_seconds ?? 600,_selector:plan.test_selector,_environment:phaseEnvironment},project,phase,report,buildDir);
+        require(built.exit_code === 0,tag + 'server build failed (exit ' + built.exit_code + '), so the probe refuses to run this phase; see ' + phase + '/build/stderr.txt');
+      }
+      native = await runCommand({...plan.test,_selector:plan.test_selector,_environment:{...phaseEnvironment,...nativeEnvironment}},project,phase,report,testDir);
+    } finally { if (collector) await collector.close(); }
+    noSymlinks(report); require(exists(report) && fs.statSync(report).isFile(),tag + 'native report missing; inspect ' + phase + '/test/stderr.txt. The wrapper must await runPlaywright(), retain its report and return its exit code');
+    const nativeReport = JSON.parse(readText(report)), errorDetails = [];
+    const [status,errors,reportedSpec] = parseNative(nativeReport,plan.report.format,plan.test_selector,plan.test_paths,project,errorDetails);
+    phaseErrors.set(phase,errorDetails);
+    require(native.exit_code === (status === 'passed' ? 0 : 1),tag + 'native exit/report mismatch');
+    const item = {native:status,errors,reported_spec:reportedSpec,exit_code:native.exit_code,report_sha256:digest(fs.readFileSync(report)),source_files:expected};
+    if (plan.cypress_command_evidence && status === 'failed') {
+      const config = plan.cypress_command_evidence, artifact = path.join(project,config.path);
+      noSymlinks(artifact); require(exists(artifact) && fs.statSync(artifact).isFile(),'Cypress failed-command evidence missing');
+      const sidecar = JSON.parse(readText(artifact));
+      errorDetails.push(...validateCypressCommandFailures(nativeReport,sidecar,config));
+      item.command_evidence = {path:artifact,sha256:digest(fs.readFileSync(artifact)),report_sha256:item.report_sha256,identity:config,phase};
+    }
+    if (plan.playwright) {
+      const receiptPath = path.join(folder,'native-selection.json');
+      require(exists(receiptPath),tag + 'native selection receipt missing; call await runPlaywright() from the approved wrapper instead of constructing a Playwright command');
+      const receipt = JSON.parse(readText(receiptPath));
+      require(receipt.report_sha256 === item.report_sha256 && receipt.exit_code === native.exit_code,tag + 'native selection receipt/report mismatch');
+      item.selection = receipt.selected;
+    }
+    if (plan.report.format === 'playwright-json') item.report_rootDir_resolved = reportRoot(nativeReport,project);
+    return item;
+  }
+  // The selected test's body window from the reporter, only when exactly one
+  // test ran, it is the receipt's selection and both hook steps were seen.
+  function testWindow(folder, selected) {
+    const filename = path.join(folder,'test-window.json');
+    if (!plan.playwright || !selected || !exists(filename)) return null;
+    let tests; try { tests = JSON.parse(readText(filename)).tests; } catch { return null; }
+    if (!Array.isArray(tests) || tests.length !== 1) return null;
+    const [entry] = tests;
+    if (!Number.isFinite(entry.start) || !Number.isFinite(entry.end) || entry.start > entry.end) return null;
+    const real = name => { try { return fs.realpathSync(name); } catch { return null; } };
+    if (typeof entry.file !== 'string' || !real(entry.file) || real(entry.file) !== real(path.join(folder,'project',selected.file))) return null;
+    if (entry.line !== selected.line) return null;
+    return {start:entry.start,end:entry.end};
+  }
+  // Server coverage receipts written by withServices() during the native
+  // command. The window runs from all services ready to the end of the
+  // wrapper callback, so it can include global setup, fixtures, teardown and
+  // background work: it shows the fault ran, not that the test body ran it.
+  function serverCoverage(coverage, window) {
+    const behavioral = new Set(); instrumentFault(source,plan.edits,{behavioral},plan);
+    const receipts = exists(coverage.dir) ? fs.readdirSync(coverage.dir).filter(name => /^coverage-[0-9a-f]+\.json$/.test(name)).map(name => JSON.parse(readText(path.join(coverage.dir,name)))) : [];
+    const sessions = receipts.reduce((sum,receipt) => sum + (receipt.sessions?.length ?? 0),0), loaded = receipts.some(receipt => receipt.edit_file_loaded === true);
+    const indexOf = name => { const match = new RegExp('^' + coverage.prefix + '_(\\d+)$').exec(name); return match && behavioral.has(Number(match[1])) ? Number(match[1]) : null; };
+    const total = Object.fromEntries([...behavioral].sort((a,b) => a - b).map(index => [index,0])), inWindow = {...total};
+    let unknownInWindow = false;
+    for (const receipt of receipts) for (const interval of receipt.intervals ?? []) {
+      // An interval's counts ran somewhere in [from, to]; only a span wholly
+      // inside the body window is test-body reach. Straddling spans drop out.
+      const inside = window !== null && Number.isFinite(interval.from) && Number.isFinite(interval.to) && interval.from >= window.start && interval.to <= window.end;
+      if (interval.counts === null) { if (inside) unknownInWindow = true; continue; }
+      for (const [name,count] of Object.entries(interval.counts)) {
+        const index = indexOf(name); if (index === null || !Number.isInteger(count) || count <= 0) continue;
+        total[index] += count; if (inside) inWindow[index] += count;
+      }
+    }
+    const reached = Object.keys(total).filter(index => total[index] > 0).map(Number), bounded = Object.keys(inWindow).filter(index => inWindow[index] > 0).map(Number);
+    // Without the edited file among the loaded scripts (directly or through a
+    // source map) the channel is unavailable, not evidence of absence.
+    const status = !sessions ? 'no-inspector' : !loaded && !reached.length ? 'unavailable' : 'available';
+    return {channel:'v8-precise-coverage',status,receipts:receipts.length,sessions,edit_file_loaded:loaded,errors:receipts.flatMap(receipt => receipt.errors ?? []),
+      uncaptured:receipts.flatMap(receipt => receipt.uncaptured ?? []),counts:total,edits_reached:reached,
+      complete:status === 'available' && behavioral.size > 0 && reached.length === behavioral.size,
+      bounded:window !== null,window,counts_in_window:inWindow,edits_reached_in_window:bounded,
+      complete_in_window:status === 'available' && window !== null && !unknownInWindow && behavioral.size > 0 && bounded.length === behavioral.size};
+  }
+  // Server-marker lines from the fault run. A line counts as test-body reach
+  // only when its own execution time lies inside the body window, at least
+  // SKEW_MS from either edge (the worker's step times are whole
+  // milliseconds); every other line only passes the fault gate.
+  function serverMarks(marker, text, window) {
+    const SKEW_MS = 50, behavioral = new Set(); instrumentFault(source,plan.edits,{behavioral},plan);
+    const language = serverMarkerLanguage(plan.reachability.edit_path), compiled = serverMarkerSpec(plan.reachability.edit_path)?.compiled === true, usable = serverMarkerUsable(plan.reachability.edit_path,plan);
+    const total = Object.fromEntries([...behavioral].sort((a,b) => a - b).map(index => [index,0])), inWindow = {...total};
+    const lines = text.split('\n').filter(Boolean);
+    let ignored = 0, loaded = false;
+    for (const line of lines) {
+      const match = /^([0-9a-f]+):(\d+|load):(\d+)$/.exec(line);
+      if (match?.[1] === marker.nonce && match[2] === 'load') { loaded = true; continue; }
+      if (!match || match[1] !== marker.nonce || !behavioral.has(Number(match[2]))) { ignored++; continue; }
+      const index = Number(match[2]), at = Number(BigInt(match[3]) / 1000000n);
+      total[index]++;
+      if (window !== null && at >= window.start + SKEW_MS && at <= window.end - SKEW_MS) inWindow[index]++;
+    }
+    const reached = Object.keys(total).filter(index => total[index] > 0).map(Number), bounded = Object.keys(inWindow).filter(index => inWindow[index] > 0).map(Number);
+    // Unsupported language, or a module that never loaded where the marker
+    // could write (another host, a container): unavailable, not a miss.
+    const status = usable && (loaded || reached.length) ? 'available' : 'unavailable';
+    return {channel:'server-timestamp-marker',language,compiled,build:!!plan.reachability.server_build,status,module_loaded:loaded,lines:lines.length,ignored,counts:total,edits_reached:reached,
+      complete:status === 'available' && behavioral.size > 0 && reached.length === behavioral.size,
+      bounded:window !== null,window,skew_ms:SKEW_MS,counts_in_window:inWindow,edits_reached_in_window:bounded,
+      complete_in_window:status === 'available' && window !== null && behavioral.size > 0 && bounded.length === behavioral.size};
+  }
+  // Copied sources and tests must keep their bytes and modes through the run.
+  function verifyPhaseFiles(project, expected, item) {
+    for (const [name,wanted] of Object.entries(expected)) { const filename = path.join(project,name); noSymlinks(filename); require(digest(fs.readFileSync(filename)) === wanted,'phase source/test changed: ' + name + '; if this is runtime data, declare the exact data file in mutable_runtime_files before preview; never exclude code/tests'); require((fs.statSync(filename).mode & 0o7777) === files[name].mode,'phase source mode changed: ' + name); }
+    item.mutable_runtime_files = Object.fromEntries((plan.mutable_runtime_files ?? []).map(name => {
+      const filename = path.join(project,name); noSymlinks(filename);
+      require(!exists(filename) || fs.statSync(filename).isFile(),'mutable runtime path became a non-file: ' + name);
+      return [name,{before_sha256:files[name]?.sha256 ?? null,after_sha256:exists(filename) ? digest(fs.readFileSync(filename)) : null}];
+    }));
+  }
+  // One extra native run in a fresh copy (no observer).
+  async function nativeOnly(phase, writeChange, collect = null) {
+    const {folder,project,expected} = phaseCopy(phase);
+    const phaseEnvironment = {...effectiveEnvironment,E2E_PROBE_RUNNER:SELF,
+      ...(plan.playwright ? {E2E_PROBE_PLAYWRIGHT:JSON.stringify({selection:plan.playwright,project,phase,report:path.join(project,plan.report.path),out:folder})} : {})};
+    const item = await runNative({phase,folder,project,expected,phaseEnvironment,writeChange:reach => writeChange(project,reach),collect});
+    verifyPhaseFiles(project,expected,item);
+    return {item,folder};
+  }
+  const writeFault = (project, reach) => {
+    const name = plan.edits[0].path, dest = path.join(project,name);
+    if (reach?.server_marker) fs.mkdirSync(path.dirname(reach.server_marker.path),{recursive:true});
+    fs.writeFileSync(dest,plan.mode === 'behavior-fault' ? instrumentFault(project,plan.edits,reach,plan) :
+      applyEdits(readText(dest),editSpans(readText(dest),plan.edits),plan.edits.map(edit => edit.after)));
+    return name;
+  };
   try {
     for (const phase of ['normal','fault','restored']) {
-      const folder = path.join(output,phase), project = path.join(folder,'project'); fs.mkdirSync(project,{recursive:true});
-      for (const [name,info] of Object.entries(files)) { const dest = path.join(project,name); fs.mkdirSync(path.dirname(dest),{recursive:true}); const data = fs.readFileSync(path.join(source,name)); require(digest(data) === info.sha256,'source changed during copy'); fs.writeFileSync(dest,data); fs.chmodSync(dest,info.mode); }
-      for (const [name,target] of deps) { const dest = path.join(project,name); fs.mkdirSync(path.dirname(dest),{recursive:true}); fs.symlinkSync(target,dest,'dir'); }
-      const expected = Object.fromEntries(Object.entries(files).filter(([name]) => !(plan.mutable_runtime_files ?? []).includes(name)).map(([name,info]) => [name,info.sha256]));
-      for (const edit of testEdits) { const dest = path.join(project,edit.path); fs.writeFileSync(dest,replaceOnce(fs.readFileSync(dest),edit)); expected[edit.path] = digest(fs.readFileSync(dest)); }
-      const reach = plan.mode === 'behavior-fault' ? {binding:'__e2e_probe_' + randomBytes(12).toString('hex'),token:randomBytes(24).toString('hex'),path:plan.reachability.edit_path,edit_count:plan.edits.length,phase,project,artifact:path.join(folder,'reachability.jsonl')} : null;
+      const {folder,project,expected} = phaseCopy(phase);
+      const coverage = plan.mode === 'behavior-fault' && phase === 'fault' && plan.reachability.server_coverage === true ?
+        {dir:path.join(folder,'server-coverage'),prefix:'__e2e_probe_cov_' + randomBytes(8).toString('hex'),edit_file:path.join(project,plan.reachability.edit_path)} : null;
+      const serverMarker = plan.mode === 'behavior-fault' && phase === 'fault' && plan.reachability.server_marker === true ?
+        {nonce:randomBytes(8).toString('hex'),path:path.join(folder,'server-marker','marks.log')} : null;
+      const reach = plan.mode === 'behavior-fault' ? newReach(phase,project,{artifact:path.join(folder,'reachability.jsonl'),...(coverage ? {coverage_prefix:coverage.prefix} : {}),...(serverMarker ? {server_marker:serverMarker} : {})}) : null;
       const phaseEnvironment = {...effectiveEnvironment,E2E_PROBE_RUNNER:SELF,
         ...(reach ? {E2E_PROBE_REACHABILITY:JSON.stringify(reach)} : {}),
         ...(plan.playwright ? {E2E_PROBE_PLAYWRIGHT:JSON.stringify({selection:plan.playwright,project,phase,report:path.join(project,plan.report.path),out:folder})} : {})};
-      if (phase === 'fault') {
-        const dest = path.join(project,plan.edits[0].path);
-        const changed = plan.mode === 'behavior-fault' ? instrumentEdits(project,plan.edits,reach) :
-          applyEdits(readText(dest),editSpans(readText(dest),plan.edits),plan.edits.map(edit => edit.after));
-        fs.writeFileSync(dest,changed);
-        expected[plan.edits[0].path] = digest(fs.readFileSync(dest));
-      }
-      const report = path.join(project,plan.report.path); fs.mkdirSync(path.dirname(report),{recursive:true}); const testDir = path.join(folder,'test'); fs.mkdirSync(testDir); const native = await runCommand({...plan.test,_selector:plan.test_selector,_environment:phaseEnvironment},project,phase,report,testDir); noSymlinks(report); require(exists(report) && fs.statSync(report).isFile(),'native report missing; inspect test/stderr.txt. The wrapper must await runPlaywright(), retain its report and return its exit code'); const nativeReport = JSON.parse(readText(report)); const errorDetails = []; const [status,errors,reportedSpec] = parseNative(nativeReport,plan.report.format,plan.test_selector,plan.test_paths,project,errorDetails); phaseErrors.set(phase,errorDetails); require(native.exit_code === (status === 'passed' ? 0 : 1),'native exit/report mismatch'); const item = {native:status,errors,reported_spec:reportedSpec,report_sha256:digest(fs.readFileSync(report)),source_files:expected};
-      if (plan.cypress_command_evidence && status === 'failed') {
-        const config = plan.cypress_command_evidence, artifact = path.join(project,config.path);
-        noSymlinks(artifact); require(exists(artifact) && fs.statSync(artifact).isFile(),'Cypress failed-command evidence missing');
-        const sidecar = JSON.parse(readText(artifact));
-        const entries = validateCypressCommandFailures(nativeReport,sidecar,config);
-        errorDetails.push(...entries);
-        item.command_evidence = {path:artifact,sha256:digest(fs.readFileSync(artifact)),report_sha256:item.report_sha256,identity:config,phase};
-      }
-      if (plan.playwright) {
-        const receiptPath = path.join(folder,'native-selection.json');
-        require(exists(receiptPath),'native selection receipt missing; call await runPlaywright() from the approved wrapper instead of constructing a Playwright command');
-        const receipt = JSON.parse(readText(receiptPath));
-        require(receipt.report_sha256 === item.report_sha256 && receipt.exit_code === native.exit_code,'native selection receipt/report mismatch');
-        item.selection = receipt.selected;
-      }
-      if (plan.report.format === 'playwright-json') item.report_rootDir_resolved = reportRoot(nativeReport,project); phases[phase] = item;
+      const collect = reach && phase === 'fault' ? reach : null;
+      const item = await runNative({phase,folder,project,expected,phaseEnvironment,collect,
+        nativeEnvironment:coverage ? {E2E_PROBE_COVERAGE:JSON.stringify(coverage)} : {},
+        writeChange:phase === 'fault' ? () => writeFault(project,reach) : null});
+      // Marks are read as soon as the native command ends: its services have
+      // stopped, and the observer, which may run the same server code, has not
+      // started.
+      const marks = serverMarker && exists(serverMarker.path) ? (noSymlinks(serverMarker.path),readText(serverMarker.path)) : '';
+      const report = path.join(project,plan.report.path); phases[phase] = item;
       if (plan.observer) { const observerDir = path.join(folder,'observer'); fs.mkdirSync(observerDir); const observed = await runCommand({...plan.observer,_selector:plan.test_selector,_environment:phaseEnvironment},project,phase,report,observerDir); require(observed.exit_code === 0,'observer command failed'); const observation = JSON.parse(readText(path.join(observerDir,'stdout.txt'))); require(typeof observation.promised_effect === 'boolean','invalid observer promised_effect boolean'); require(observation.project === project,'observer phase provenance mismatch'); require(Array.isArray(observation.evidence) && observation.evidence.length,'observer requires actual evidence files');
-        for (const entry of observation.evidence) { keys(entry,['path','sha256'],['path','sha256']); const name = relative(entry.path); require(!Object.hasOwn(files,name) && name !== plan.report.path,'observer evidence must be a fresh observation artifact'); const filename = path.join(project,name); noSymlinks(filename); require(exists(filename) && fs.statSync(filename).isFile() && digest(fs.readFileSync(filename)) === entry.sha256,'observer evidence missing or hash mismatch'); }
+        for (const entry of observation.evidence) { keys(entry,['path','sha256'],['path','sha256']); const name = relative(entry.path); require(!Object.hasOwn(files,name) && name !== plan.report.path,'observer evidence must be a fresh observation artifact'); checkObservation(project,entry); }
         let hits = [];
         if (reach && exists(reach.artifact)) {
           noSymlinks(reach.artifact);
@@ -719,16 +1232,31 @@ async function executePhases(plan,{source,files,deps,effectiveEnvironment = envi
         item.reachability = {kind:'browser-binding',hits:hits.length,edits_reached:[...reached].sort(),artifact:reach?.artifact ?? null,sha256:hits.length ? digest(fs.readFileSync(reach.artifact)) : null};
         item.observer = {...observation,fault_reached:phase === 'fault' && reach !== null && reached.size === reach.edit_count};
       }
-      for (const [name,wanted] of Object.entries(expected)) { const filename = path.join(project,name); noSymlinks(filename); require(digest(fs.readFileSync(filename)) === wanted,'phase source/test changed: ' + name + '; if this is runtime data, declare the exact data file in mutable_runtime_files before preview; never exclude code/tests'); require((fs.statSync(filename).mode & 0o7777) === files[name].mode,'phase source mode changed: ' + name); }
-      item.mutable_runtime_files = Object.fromEntries((plan.mutable_runtime_files ?? []).map(name => {
-        const filename = path.join(project,name); noSymlinks(filename);
-        require(!exists(filename) || fs.statSync(filename).isFile(),'mutable runtime path became a non-file: ' + name);
-        return [name,{before_sha256:files[name]?.sha256 ?? null,after_sha256:exists(filename) ? digest(fs.readFileSync(filename)) : null}];
-      }));
+      if (collect && plan.reachability?.test_run_marker !== false) {
+        const artifact = path.join(folder,'test-reachability.jsonl');
+        const testHits = exists(artifact) ? readText(artifact).trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+        // A hit counts only if it arrived while the selected test body ran
+        // (not during service readiness, --list, global setup, fixtures or
+        // teardown) and came from a page (browser requests carry Origin;
+        // server or Node hits do not and may come from polling). Without a
+        // body window the hits are supplementary and survival needs the
+        // throwing control.
+        const window = testWindow(folder,item.selection);
+        const inside = testHits.filter(hit => window && Number.isFinite(hit.t) && hit.t >= window.start && hit.t <= window.end);
+        const pageHits = inside.filter(hit => typeof hit.origin === 'string' && hit.origin);
+        const valid = index => Number.isInteger(index) && index >= 0 && index < reach.edit_count;
+        const testReached = new Set(pageHits.map(hit => hit.edit_index).filter(valid));
+        item.test_reachability = {channel:'loopback-collector',hits:testHits.length,bounded:window !== null,window,hits_in_window:inside.length,
+          edits_reached:[...testReached].sort((a,b) => a - b),edits_reached_server:[...new Set(inside.filter(hit => !pageHits.includes(hit)).map(hit => hit.edit_index).filter(valid))].sort((a,b) => a - b),
+          edits_seen_unbounded:[...new Set(testHits.map(hit => hit.edit_index).filter(valid))].sort((a,b) => a - b),complete:window !== null && testReached.size === reach.edit_count};
+        item.test_reachability.seen_complete = item.test_reachability.edits_seen_unbounded.length === reach.edit_count;
+      }
+      if (coverage) item.server_coverage = serverCoverage(coverage,testWindow(folder,item.selection));
+      if (serverMarker) item.server_marker = serverMarks(serverMarker,marks,testWindow(folder,item.selection));
+      verifyPhaseFiles(project,expected,item);
       require(canonical(tree(source)) === canonical(files),'original source changed');
     }
   } catch (e) { error = e.message; }
-  finally { try { const after = tree(source); afterDigest = digest(canonical(after)); require(canonical(after) === canonical(files),'original source changed'); } catch (e) { error = e.message; } }
   let verdict = 'CANNOT_VERIFY', linked = false, behaviorComparison;
   // Compare whole file identities and complete coordinates, never a basename suffix.
   const coordinates = value => /^(.*?):(\d+)(?::(\d+))?$/.exec(value);
@@ -880,25 +1408,110 @@ async function executePhases(plan,{source,files,deps,effectiveEnvironment = envi
     // A reversed response is useful review evidence, not a valid V3 baseline.
     // Require linked failures and consistent observations so unlinked setup failures,
     // recovery drift and unreached faults do not become regression diagnoses.
-    if (plan.mode === 'behavior-fault' && fault.native === 'passed' && fault.observer.fault_reached && !fault.observer.promised_effect &&
+    if (plan.mode === 'behavior-fault' && fault.native === 'passed' && faultReached(fault) && !fault.observer.promised_effect &&
         ['normal','restored'].every(p => linkedFailure(phases[p],p) && phases[p].observer.promised_effect && !phases[p].observer.fault_reached)) {
       behaviorComparison = {
         classification:'INVERTED_RESPONSE',requires_review:true,
         reason:'The same test passed with the observed promise violation and failed with the pinned failure text and location in both promise-holding phases. Confirm that the reported error is the intended assertion failure and review it against the sourced requirement; text linkage alone does not establish assertion execution, author intent or a catalog finding.',
       };
     }
-    if (baseline) { if (plan.mode === 'assertion-mutation') { if (linked) verdict = 'ASSERTION_SENSITIVE'; } else if (fault.observer.fault_reached && !fault.observer.promised_effect) { if (linked) verdict = 'DETECTED'; else if (fault.native === 'passed') verdict = 'SURVIVED'; } }
+    if (baseline) { if (plan.mode === 'assertion-mutation') { if (linked) verdict = 'ASSERTION_SENSITIVE'; } else if (faultReached(fault) && !fault.observer.promised_effect) { if (linked) verdict = 'DETECTED'; else if (fault.native === 'passed') verdict = 'SURVIVED'; } }
   }
+  let survivalReach = null, confirmRun = null;
+  // In-body evidence per edit: page hits inside the test window and, for Node
+  // services, coverage counted wholly inside that window; for other server
+  // languages, marker lines timestamped inside it.
+  const pageMarked = new Set(phases.fault?.test_reachability?.edits_reached ?? []), coverageMarked = new Set(phases.fault?.server_coverage?.status === 'available' ? phases.fault.server_coverage.edits_reached_in_window : []),
+    markerMarked = new Set(phases.fault?.server_marker?.status === 'available' ? phases.fault.server_marker.edits_reached_in_window : []);
+  const bodyChannels = edits => [...([...edits].some(index => pageMarked.has(index)) ? ['test-run-marker'] : []),...([...edits].some(index => coverageMarked.has(index)) ? ['server-v8-coverage'] : []),
+    ...([...edits].some(index => markerMarked.has(index)) ? ['server-timestamp-marker'] : [])];
+  if (verdict === 'SURVIVED' && phases.fault.test_reachability?.complete) survivalReach = 'test-run-marker';
+  else if (verdict === 'SURVIVED') {
+    // Every behavioral edit needs its own evidence: a test-run hit, or a
+    // control run where only that edit throws and the test fails with that
+    // edit's control error. Reaching edit A says nothing about edit B.
+    try {
+      const behavioral = new Set(); instrumentFault(source,plan.edits,{behavioral},plan);
+      const marked = new Set([...pageMarked,...coverageMarked,...markerMarked]);
+      const needed = [...behavioral].sort((a,b) => a - b).filter(index => !marked.has(index));
+      require(behavioral.size,'no behavioral edit can be controlled');
+      const runs = [];
+      for (const index of needed) {
+        const nonce = randomBytes(8).toString('hex'), phase = plan.edits.length === 1 ? 'reach-control' : 'reach-control-' + index;
+        const {item} = await nativeOnly(phase,(project,reach) => writeFault(project,reach),newReach(phase,null,{control:true,control_nonce:nonce,control_index:index}));
+        // Only a failure that carries this run's control message counts: an
+        // unrelated assertion, a timeout or a setup failure is not evidence
+        // that the test ran the edited code.
+        const tag = `[${nonce}:${index}]`, texts = [...(phaseErrors.get(phase) ?? []).map(entry => entry.text),...item.errors.map(String)];
+        runs.push({...item,edit_index:index,phase,attributable:item.native === 'failed' && texts.some(text => text.includes(tag))});
+        if (!runs.at(-1).attributable) break;
+      }
+      if (!needed.length) survivalReach = bodyChannels(behavioral).join('+');
+      else reachControl = {...runs[0],native:runs.every(run => run.native === 'failed') ? 'failed' : 'passed',attributable:runs.length === needed.length && runs.every(run => run.attributable),
+        edits_marked:[...marked].sort((a,b) => a - b),edits:runs.map(({edit_index,phase,native,attributable,exit_code,errors}) => ({edit_index,phase,native,attributable,exit_code,errors}))};
+      const bad = runs.at(-1);
+      if (!bad) { /* every behavioral edit has a test-run hit */ }
+      else if (bad.native !== 'failed') { verdict = 'CANNOT_VERIFY'; error = 'reachability control: the selected test recorded no hit on edit ' + bad.edit_index + ' and also passed when that edited statement threw, so its survival is not evidence of a weak test'; }
+      else if (!bad.attributable) { verdict = 'CANNOT_VERIFY'; error = 'reachability control: the selected test failed, but not with the injected control error for edit ' + bad.edit_index + ', so the failure is not evidence that it ran the edited code'; }
+      else survivalReach = [...bodyChannels(marked),'throw-control'].join('+');
+    } catch (e) { verdict = 'CANNOT_VERIFY'; error = 'reachability control did not complete: ' + e.message + (/timeout|timed out/i.test(e.message) ? '; a control that times out may have reached the throwing code and waited, but that is not attributable, so survival is not established' : ''); }
+  }
+  // Opt-in: a detection counts only if a second fault run fails the same way.
+  if (plan.confirm_detection && ['DETECTED','ASSERTION_SENSITIVE'].includes(verdict)) {
+    try {
+      ({item:confirmRun} = await nativeOnly('fault-confirm',project => writeFault(project,plan.mode === 'behavior-fault' ? newReach('fault-confirm',project) : null)));
+      confirmRun.linked = linkedFailure(confirmRun,'fault-confirm');
+      if (!confirmRun.linked) { verdict = 'CANNOT_VERIFY'; error = 'confirm rerun did not reproduce the linked failure; treat this detection as flaky'; }
+    } catch (e) { verdict = 'CANNOT_VERIFY'; error = 'confirm rerun did not complete: ' + e.message; }
+  }
+  if (!error) {
+    try { recheckObservations(phases); }
+    catch (e) {
+      error = e.message;
+      verdict = 'CANNOT_VERIFY';
+      behaviorComparison = undefined;
+    }
+  }
+  // Final original-source snapshot after every run (primary, control, confirm):
+  // assign the observed digest first, then compare; a failed snapshot leaves
+  // integrity unknown and the verdict inconclusive.
+  let integrity = null;
+  try { const after = tree(source); afterDigest = digest(canonical(after)); integrity = canonical(after) === canonical(files); }
+  catch (e) { afterDigest = null; integrity = null; error = (error ? error + '; ' : '') + 'original source integrity unknown: ' + e.message; }
+  if (integrity !== true) { verdict = 'CANNOT_VERIFY'; if (integrity === false && !/original source changed/.test(error ?? '')) error = (error ? error + '; ' : '') + 'original source changed'; }
   const evidenceComplete = error === null && Object.keys(phases).length === 3;
   if (verdict === 'CANNOT_VERIFY' && error === null) {
     const reasons = []; for (const phase of ['normal','restored']) { if (phases[phase].native !== 'passed') reasons.push(phase + ' native baseline did not pass'); if (plan.observer && !phases[phase].observer.promised_effect) reasons.push(phase + ' promised effect absent'); }
-    if (plan.mode === 'behavior-fault') { if (!phases.fault.observer.fault_reached) reasons.push('fault was not reached by an executor runtime marker; attachReachability(page) before navigation and exercise the edited statement; source comments and booleans are not proof'); if (phases.fault.observer.promised_effect) reasons.push('fault wrong state was not observed'); }
+    if (plan.mode === 'behavior-fault') { if (!faultReached(phases.fault)) reasons.push('fault was not reached: neither the observer binding nor the selected test run recorded a hit on every edited statement (observer edits reached: ' + JSON.stringify(phases.fault.reachability?.edits_reached ?? []) + ', test-run edits seen: ' + JSON.stringify(phases.fault.test_reachability?.edits_seen_unbounded ?? []) + (phases.fault.server_marker ? ', server marker (' + phases.fault.server_marker.status + ') edits reached: ' + JSON.stringify(phases.fault.server_marker.edits_reached) + (phases.fault.server_marker.compiled && !phases.fault.server_marker.module_loaded ? (phases.fault.server_marker.build ? '; server not rebuilt from edited source: no load mark from the edited file' : '; no server_build, so the compiled service carries no marker') : '') : '') + (phases.fault.server_coverage ? ', server coverage edits reached: ' + JSON.stringify(phases.fault.server_coverage.edits_reached) + ' in ' + phases.fault.server_coverage.sessions + ' Node inspector session(s)' : '') + '); the browser binding sees only browser code the observer runs, server code reports through the test-run collector, so exercise the edited statement in the test and check that the loopback hit is not blocked; source comments and booleans are not proof'); if (phases.fault.observer.promised_effect) reasons.push('fault wrong state was not observed'); }
     if (phases.fault.native === 'failed' && !linked) reasons.push(attribution(phases.fault,'fault').reason); if (plan.mode === 'assertion-mutation' && !linked) reasons.push('assertion mutation produced no linked failure'); error = reasons.join('; ') || 'incomplete three-phase evidence';
   }
-  return {verdict,error,phases,expected_failure_target:target,evidence_complete:evidenceComplete,
-    failure_attribution:linked ? 'structured-expected-failure' : null,
-    ...(behaviorComparison ? {behavior_comparison:behaviorComparison} : {}),limitation:LIMITATION,source_before_sha256:beforeDigest,source_after_sha256:afterDigest,original_source_unchanged:beforeDigest === afterDigest,behavior_proof:plan.mode === 'behavior-fault' && ['SURVIVED','DETECTED'].includes(verdict)};
+  const faultReach = phases.fault ? [...(phases.fault.observer?.fault_reached ? ['observer-binding'] : []),...(phases.fault.test_reachability?.complete ? ['test-run-marker'] : phases.fault.test_reachability?.seen_complete ? ['test-run-marker-unbounded'] : []),...(phases.fault.server_coverage?.complete ? ['server-v8-coverage'] : []),...(phases.fault.server_marker?.complete ? ['server-timestamp-marker'] : [])] : [];
+  return {verdict,error,phases,expected_failure_target:target,evidence_complete:evidenceComplete,fault_reach:faultReach,
+    failure_attribution:linked ? 'structured-expected-failure' : null,...(reachControl ? {reach_control:reachControl} : {}),...(survivalReach ? {survival_reach:survivalReach} : {}),...(confirmRun ? {confirm_detection:confirmRun} : {}),
+    ...(behaviorComparison ? {behavior_comparison:behaviorComparison} : {}),limitation:LIMITATION,source_before_sha256:beforeDigest,source_after_sha256:afterDigest,original_source_unchanged:integrity,behavior_proof:plan.mode === 'behavior-fault' && ['SURVIVED','DETECTED'].includes(verdict)};
 }
+// Derive advice from the final verdict only. A patch can replace the inner verdict.
+function nextAssertion(plan, result) {
+  if (result.verdict !== 'SURVIVED' || !result.behavior_proof || !result.evidence_complete ||
+      !result.survival_reach || result.original_source_unchanged !== true) return;
+  const {normal} = result.phases;
+  const spec = normal.reported_spec;
+  const hash = normal.source_files[spec];
+  const observations = {};
+  for (const [name, phase] of Object.entries(result.phases)) {
+    if (!hash || phase.reported_spec !== spec || phase.source_files[spec] !== hash ||
+        phase.native !== 'passed') return;
+    observations[name] = phase.observer.evidence;
+  }
+  return {
+    scope:'selected-test', review_required:true,
+    spec, selector:plan.test_selector, spec_sha256:hash,
+    promise:plan.promise,
+    action:'Assert the promised outcome after the action. Compare the normal and restored observations with the fault before choosing a matcher.',
+    observations
+  };
+}
+
 export async function main(argv = process.argv.slice(2)) {
   if (argv.length === 1 && ['--help','-h'].includes(argv[0])) { console.log('Preview: node run-probe.mjs --plan manifest.json [--test-patch patch.json] --output-dir /fresh/preview\nExecute: node run-probe.mjs --approved-preview /fresh/preview/preview.json --output-dir /fresh/run --execute --trust-checkout --approve-sha256 DIGEST\n' + LIMITATION); return 0; }
   let result = {verdict:'ERROR',limitation:LIMITATION}, output, source, plan, ownsOutput = false;
@@ -922,6 +1535,8 @@ export async function main(argv = process.argv.slice(2)) {
     if (prepared.patch) { fs.writeFileSync(path.join(output,'test-patch.json'),prepared.patchText); fs.writeFileSync(path.join(output,'proposed-test-fix.diff'),testDiff(source,prepared.patch)); }
     if (options['--execute']) { require(prepare(plan,readPatch(),prepared.effectiveEnvironment).approval === prepared.approval,'source changed since approval check'); result = await execute(plan,prepared,output); } else result = {verdict:'PREVIEW',approval_sha256:prepared.approval,limitation:LIMITATION,commands_executed:0,...(prepared.patch ? {test_patch_sha256:prepared.patchHash} : {})};
   } catch (e) { result.error = e.message; }
+  const advice = nextAssertion(plan,result);
+  if (advice) result.next_assertion = advice;
   result.candidate = {source:source ?? null,selector:object(plan) ? plan.test_selector ?? null : null}; result.runner = {sha256:digest(fs.readFileSync(SELF)),runtime_sha256:runtimeHashes(),execution:'trusted local subprocesses; no sandbox'}; result.sourceUnchanged = result.original_source_unchanged ?? null; result.temporaryArtifactsRemaining = output && exists(output) ? output : null;
   result.verification = Object.fromEntries(['V1','V2','V3','V4','V5','V6'].map(key => [key,{verdict:'CANNOT_VERIFY',reason:'Not established by this bounded probe'}]));
   if (result.verdict === 'ASSERTION_SENSITIVE') result.verification.V2 = {verdict:'PASS',reason:'Normal/recovery pass and exact assertion mutation produces linked failure; no behavior proof'};

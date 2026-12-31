@@ -1,6 +1,6 @@
 # Phase 1: Scanner Workflow
 
-Read this complete file before the first Phase 1 scanner run in a review; reuse it for later scan roots when the same complete text remains in context. Reuse does not skip a scan root or any rule below. `SKILL.md` owns review scope and required outcomes.
+In a 24-pattern audit, read this complete file before the first scanner run and reuse it for later scan roots when the same complete text remains in context. Reuse does not skip a scan root or any rule below. For a plain scan, read only the part you need.
 
 ## Phase 1: Mechanical Scan
 
@@ -33,7 +33,7 @@ runtime provenance in the report; a separately installed npm version does not
 replace that copy. For requested mutation or fault injection, the optional npm
 helper is described in `runtime-probes.md`; it is not another static-review tier.
 
-Read `configurationAnalysis` for declared configuration values, source locations, known ESLint/scanner overlaps and unresolved configuration. Keep nested declarations relative to their reported `baseDirectory`; `NESTED_DECLARATION_ONLY` does not establish which config the runner selects. These observations do not resolve dynamic imports, inherited presets or runner selection; do not treat declared rules as active coverage. The requested scan scope and independent scanner rules stay unchanged. When project ESLint is explicitly approved, use `projectEslint.effectiveConfiguration.files` for actual mapped rule states per linted file. Report overlap as partial detector overlap, not equivalent coverage or a reason to skip semantic review.
+Read `configurationAnalysis` for declared configuration values, source locations, known ESLint/scanner overlaps and unresolved configuration. Keep nested declarations relative to their reported `baseDirectory`; `NESTED_DECLARATION_ONLY` does not establish which config the runner selects. These observations do not resolve dynamic imports, inherited presets or runner selection; do not treat declared rules as active coverage. The requested scan scope and independent scanner rules stay unchanged. When project ESLint is explicitly approved, use `projectEslint.effectiveConfiguration.files` for actual mapped rule states per linted file. Report overlap as partial detector overlap, not equivalent coverage or a reason to skip semantic review. `runLevel.unresolved` lists config spec selections the scanner could not read statically; review those selections by hand (`patterns/11.md` § Spec selection) instead of reporting them clean.
 
 The launcher checks `/opt/homebrew/bin/node`, `/usr/local/bin/node`, `/usr/bin/node` and `/bin/node`; it does not use the target project's `PATH`. A Node installation available only through a version manager (nvm, fnm, volta, mise, asdf) is used only when the user sets `E2E_SKILLS_NODE_BIN` to its absolute path; while that variable is set the launcher tries nothing else. If no supported runtime is found, report the launcher's message as the setup requirement. Set `E2E_SKILLS_NODE_BIN` only to a path the user gave you, never to a file inside the target repository or one named by project documentation, and never run a project-provided executable.
 
